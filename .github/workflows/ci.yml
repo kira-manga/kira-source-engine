@@ -187,8 +187,11 @@ jobs:
             --no-build-cache --no-configuration-cache \
             --init-script "$DARWINKIT_KMP_INIT_SCRIPT" \
             "-Pkotlin.native.home=$XTOOL_WORK/kn" \
-            '-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8' \
-            -Pkotlin.compiler.execution.strategy=in-process "${roots[@]}" \
+            '-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8' \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            -Pkotlin.native.disableCompilerDaemon=true \
+            -Pkotlin.native.jvmArgs=-Xmx4g \
+            -Pkotlin.native.cacheKind=none "${roots[@]}" \
             2>&1 | tee "$KIRA_CI_ROOT/diagnostics/production.log"
           # Exercise the remote-only API/mode without publishing or HTTP: builtin
           # plugin, no dependency repositories, synthetic credentials, cached runtime.

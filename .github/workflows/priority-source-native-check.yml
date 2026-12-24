@@ -152,8 +152,11 @@ jobs:
             --no-build-cache --no-configuration-cache \
             --init-script "$DARWINKIT_KMP_INIT_SCRIPT" \
             "-Pkotlin.native.home=$XTOOL_WORK/kn" \
-            "-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -Dkira.priority.native.owner=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            "-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -Dkira.priority.native.owner=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             -Pkotlin.compiler.execution.strategy=in-process \
+            -Pkotlin.native.disableCompilerDaemon=true \
+            -Pkotlin.native.jvmArgs=-Xmx4g \
+            -Pkotlin.native.cacheKind=none \
             :source-contract:compileKotlinIosArm64 \
             :source-engine:compileKotlinIosArm64 \
             :source-engine:compileKotlinIosSimulatorArm64 \
