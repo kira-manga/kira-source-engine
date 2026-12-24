@@ -300,4 +300,77 @@ class FilterRequestComposerTest {
         )
         assertTrue(pairs == pairs.sortedBy { p -> filters.indexOfFirst { it.request.param == p.first } })
     }
+
+    @Test
+    fun header_target_rejects_crlf_and_ascii_control_characters() {
+        val textHeader =
+            FilterDefinition(
+                id = "lang",
+                label = "Language",
+                type = "text",
+                request = FilterRequestSpec(target = "header", param = "X-Lang"),
+            )
+        val forbiddenValues =
+            listOf(
+                "en\r\nX-Injected: evil",
+                "en\nX-Injected: evil",
+                "en\rX-Injected: evil",
+                "en\u0000evil",
+                "en\tevil",
+                "en\u001Fevil",
+                "en\u007Fevil",
+            )
+        for (bad in forbiddenValues) {
+            val result = FilterRequestComposer.compose(listOf(textHeader), "search", selections("lang" to listOf(bad)))
+            assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), result)
+        }
+        // Printable ASCII (including ordinary spaces) remains allowed.
+        val valid = composed(listOf(textHeader), selections("lang" to listOf("en-US, en;q=0.9")))
+        assertEquals(mapOf("X-Lang" to "en-US, en;q=0.9"), valid.headerEntries)
+
+        // Control characters introduced via CSV delimiter or toggle wire value are also rejected.
+        val csvWithCrLfDelimiter =
+            genres("csv", defaults = listOf("action", "drama")).copy(
+                request = FilterRequestSpec(target = "header", param = "X-Genres", encode = "csv", delimiter = "\r\n"),
+            )
+        assertEquals(
+            SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+            FilterRequestComposer.compose(listOf(csvWithCrLfDelimiter), "search", SourceFilterSelections()),
+        )
+
+        val toggleWithLf =
+            FilterDefinition(
+                id = "mode",
+                label = "Mode",
+                type = "toggle",
+                default = "true",
+                request = FilterRequestSpec(target = "header", param = "X-Mode", trueValue = "on\nX-Bad: 1"),
+            )
+        assertEquals(
+            SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+            FilterRequestComposer.compose(listOf(toggleWithLf), "search", SourceFilterSelections()),
+        )
+    }
+
+    @Test
+    fun header_target_deduplicates_same_name_case_insensitively() {
+        val first =
+            FilterDefinition(
+                id = "lang_primary",
+                label = "Primary",
+                type = "text",
+                default = "en",
+                request = FilterRequestSpec(target = "header", param = "X-Lang"),
+            )
+        val second =
+            FilterDefinition(
+                id = "lang_override",
+                label = "Override",
+                type = "text",
+                default = "ar",
+                request = FilterRequestSpec(target = "header", param = "x-lang"),
+            )
+        val result = composed(listOf(first, second))
+        assertEquals(mapOf("x-lang" to "ar"), result.headerEntries)
+    }
 }

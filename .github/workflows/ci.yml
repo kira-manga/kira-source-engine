@@ -167,6 +167,9 @@ jobs:
             -x :source-contract:iosSimulatorArm64Test
             -x :source-engine:iosSimulatorArm64Test
             -x :source-testkit:iosSimulatorArm64Test
+            :source-contract:jvmJar
+            :source-engine:jvmJar
+            :source-testkit:jvmJar
             :source-contract:compileKotlinIosArm64
             :source-engine:compileKotlinIosArm64
             :source-testkit:compileKotlinIosArm64
@@ -282,6 +285,106 @@ jobs:
           done
           [[ ! -d "$GRADLE_USER_HOME/daemon" ]] || { echo '::error::Owned daemon registry has no installed Gradle launcher'; exit 1; }
           echo 'No installed owned Gradle runtime; no stop/bootstrap needed.'
+
+      - name: Verify Kotlin 2.2 JVM metadata compatibility across all 3 JVM JARs
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY' 2>&1 | tee "$KIRA_CI_ROOT/diagnostics/jvm-metadata-check.log"
+          import os, pathlib, re, shutil, subprocess, zipfile
+
+          MAX_MV = (2, 2, 0)
+          MODULES = ("source-contract", "source-engine", "source-testkit")
+
+          root = pathlib.Path(os.environ["KIRA_CI_ROOT"])
+          assert not root.is_symlink() and (root / "tmp").resolve(strict=True) == root / "tmp"
+          scratch = root / "tmp/jvm-metadata-check"
+          shutil.rmtree(scratch, ignore_errors=True)
+          scratch.mkdir(mode=0o700)
+
+          try:
+              for module in MODULES:
+                  libs_dir = pathlib.Path(module) / "build/libs"
+                  jars = sorted(
+                      p for p in libs_dir.glob(f"{module}-jvm-*.jar")
+                      if not p.name.endswith(("-sources.jar", "-javadoc.jar"))
+                  )
+                  assert len(jars) == 1, f"Expected exactly 1 JVM JAR for {module} in {libs_dir}, found: {jars}"
+                  jar_path = jars[0]
+
+                  extract_dir = scratch / module
+                  extract_dir.mkdir(mode=0o700)
+                  class_files = []
+                  with zipfile.ZipFile(jar_path, "r") as zf:
+                      for entry in zf.namelist():
+                          if not entry.endswith(".class") or entry == "module-info.class" or entry.startswith("META-INF/"):
+                              continue
+                          parts = pathlib.PurePosixPath(entry).parts
+                          assert parts and not entry.startswith("/") and ".." not in parts, f"Unsafe JAR entry: {entry}"
+                          dest = extract_dir.joinpath(*parts)
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          dest.write_bytes(zf.read(entry))
+                          class_files.append(str(dest))
+
+                  assert class_files, f"No .class files found in {jar_path}"
+
+                  checked = 0
+                  seen_versions = set()
+                  violations = []
+                  for i in range(0, len(class_files), 100):
+                      batch = class_files[i:i + 100]
+                      proc = subprocess.run(
+                          ["javap", "-v", *batch],
+                          check=True,
+                          capture_output=True,
+                          text=True,
+                      )
+                      current_class = None
+                      in_metadata = False
+                      metadata_indent = ""
+                      saw_mv = False
+                      for line in proc.stdout.splitlines():
+                          if line.startswith("Classfile "):
+                              if in_metadata and not saw_mv:
+                                  raise AssertionError(f"kotlin.Metadata without mv in {current_class}")
+                              current_class = line.split("Classfile ", 1)[1].strip()
+                              in_metadata = False
+                              saw_mv = False
+                              continue
+                          meta_open = re.match(r"^(\s*)kotlin\.Metadata\(\s*$", line)
+                          if meta_open:
+                              in_metadata = True
+                              metadata_indent = meta_open.group(1)
+                              saw_mv = False
+                              continue
+                          if in_metadata:
+                              if re.match(r"^" + re.escape(metadata_indent) + r"\),?\s*$", line):
+                                  if not saw_mv:
+                                      raise AssertionError(f"kotlin.Metadata without mv in {current_class}")
+                                  in_metadata = False
+                                  continue
+                              mv_match = re.match(r"^\s+mv=\[\s*([0-9,\s]+?)\s*\],?\s*$", line)
+                              if mv_match:
+                                  mv = tuple(int(part.strip()) for part in mv_match.group(1).split(","))
+                                  assert len(mv) >= 2, f"Malformed mv={mv} in {current_class}"
+                                  saw_mv = True
+                                  checked += 1
+                                  seen_versions.add(mv)
+                                  if mv > MAX_MV:
+                                      violations.append((current_class, mv))
+                      if in_metadata and not saw_mv:
+                          raise AssertionError(f"Unterminated kotlin.Metadata without mv in {current_class}")
+
+                  assert checked > 0, f"No @kotlin.Metadata annotations found in {jar_path}"
+                  assert not violations, f"Kotlin metadata version exceeds {MAX_MV} in {jar_path}: {violations}"
+                  print(
+                      f"{jar_path}: verified {checked} @kotlin.Metadata annotations "
+                      f"across {len(class_files)} classes; mv={sorted(seen_versions)} <= {MAX_MV}"
+                  )
+          finally:
+              shutil.rmtree(scratch, ignore_errors=True)
+          PY
 
       - name: Compare committed inputs at the phase boundary
         run: python3 -B .github/scripts/publication_policy.py ci-check --state "$KIRA_CI_ROOT/before.json"

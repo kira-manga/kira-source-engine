@@ -4,6 +4,7 @@ import me.manga.kira.source.contracts.SourceEngineError
 import me.manga.kira.source.contracts.SourceEngineResult
 import me.manga.kira.source.contracts.SourceFilterSelections
 import me.manga.kira.source.contracts.model.FilterDefinition
+import me.manga.kira.source.contracts.model.FilterRequestSpec
 
 /**
  * The request contribution of one composed filter set — what [FilterRequestComposer] hands the
@@ -84,13 +85,21 @@ internal object FilterRequestComposer {
                     // (`path` is validator-guaranteed a non-empty default; this is the defensive floor.)
                     "path" -> templateVars[request.param] = ""
                     "body-json" -> templateVars[request.param] = if (request.encode == "json-array") "[]" else ""
-                    else -> if (!request.omitIfEmpty) addPairs(filter, listOf(""), queryPairs, formEntries, headerEntries)
+                    "header" -> if (!request.omitIfEmpty) putHeader(headerEntries, request.param, "")
+                    else -> if (!request.omitIfEmpty) addPairs(filter, listOf(""), queryPairs, formEntries)
                 }
                 continue
             }
 
             when (request.target) {
-                "query", "form", "header" -> addPairs(filter, values, queryPairs, formEntries, headerEntries)
+                "query", "form" -> addPairs(filter, values, queryPairs, formEntries)
+                "header" -> {
+                    val headerValue = headerValueOf(request, values)
+                    if (containsControlChar(headerValue)) {
+                        return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+                    }
+                    putHeader(headerEntries, request.param, headerValue)
+                }
                 "path" ->
                     templateVars[request.param] =
                         values.joinToString(request.delimiter) { UrlEncode.encode(it) }
@@ -133,7 +142,6 @@ internal object FilterRequestComposer {
         values: List<String>,
         queryPairs: MutableList<Pair<String, String>>,
         formEntries: MutableList<Pair<String, String>>,
-        headerEntries: MutableMap<String, String>,
     ) {
         val request = filter.request
         val pairs =
@@ -145,9 +153,29 @@ internal object FilterRequestComposer {
         when (request.target) {
             "query" -> queryPairs += pairs
             "form" -> formEntries += pairs
-            "header" -> headerEntries[request.param] = pairs.joinToString(request.delimiter) { it.second }
         }
     }
+
+    private fun headerValueOf(
+        request: FilterRequestSpec,
+        values: List<String>,
+    ): String =
+        when (request.encode) {
+            "repeat", "csv" -> values.joinToString(request.delimiter)
+            else -> values.first()
+        }
+
+    private fun putHeader(
+        headerEntries: MutableMap<String, String>,
+        name: String,
+        value: String,
+    ) {
+        headerEntries.keys.removeAll { it.equals(name, ignoreCase = true) }
+        headerEntries[name] = value
+    }
+
+    private fun containsControlChar(value: String): Boolean =
+        value.any { it.code < 0x20 || it.code == 0x7F }
 
     /**
      * The filter's LOGICAL value: selection if present, else default. Select/multiselect values are

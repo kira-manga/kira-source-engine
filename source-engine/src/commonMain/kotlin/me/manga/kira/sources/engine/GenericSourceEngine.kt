@@ -267,7 +267,7 @@ class GenericSourceEngine(
                 return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("request:chapterId"))
             }
             val url = FilterRequestComposer.appendQueryPairs(Templates.expand(endpoint.url, vars), composed.queryPairs)
-            val headers = ((precomputedHeaders ?: requestHeaders()) + composed.headerEntries).toMap()
+            val headers = mergeHeadersCaseInsensitively(precomputedHeaders ?: requestHeaders(), composed.headerEntries)
             val form = if (method == SourceHttpMethod.POST_FORM) {
                 endpoint.formBody.map { (key, value) -> key to Templates.expand(value, vars) } + composed.formEntries
             } else {
@@ -392,7 +392,27 @@ class GenericSourceEngine(
      * and its page results retain one snapshot, even if storage changes before the response arrives.
      */
     private suspend fun requestHeaders(): Map<String, String> =
-        if (config.usesCapturedHeaders) staticHeaders + headerStore.headersFor(config.api).toMap() else staticHeaders.toMap()
+        if (config.usesCapturedHeaders) {
+            mergeHeadersCaseInsensitively(staticHeaders, headerStore.headersFor(config.api))
+        } else {
+            mergeHeadersCaseInsensitively(emptyMap(), staticHeaders)
+        }
+
+    private fun mergeHeadersCaseInsensitively(
+        base: Map<String, String>,
+        overrides: Map<String, String>,
+    ): Map<String, String> {
+        val merged = LinkedHashMap<String, String>(base.size + overrides.size)
+        for ((key, value) in base) {
+            merged.keys.removeAll { it.equals(key, ignoreCase = true) }
+            merged[key] = value
+        }
+        for ((key, value) in overrides) {
+            merged.keys.removeAll { it.equals(key, ignoreCase = true) }
+            merged[key] = value
+        }
+        return merged
+    }
 
     private fun methodOf(method: String): SourceHttpMethod = when (method.lowercase()) {
         "post-form", "post_form", "postform" -> SourceHttpMethod.POST_FORM
@@ -774,10 +794,16 @@ class GenericSourceEngine(
 
     private fun absolutize(value: String, base: String): String = when {
         value.isEmpty() -> value
-        value.startsWith("http://") || value.startsWith("https://") -> value
+        value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true) -> value
         value.startsWith("//") -> "https:$value"
         value.startsWith("/") -> base.trimEnd('/') + value
         else -> "${base.trimEnd('/')}/$value"
+    }
+
+    private fun extractItemId(itemUrl: String): String {
+        val parsed = HttpDestination.parse(itemUrl)
+        if (parsed != null) return parsed.lastPathSegment().orEmpty()
+        return itemUrl.substringBefore('#').substringBefore('?').trimEnd('/').substringAfterLast('/')
     }
 
     private fun vars(
@@ -798,7 +824,7 @@ class GenericSourceEngine(
         "itemUrl" to itemUrl,
         "chapterUrl" to chapterUrl,
         "chapterId" to HttpDestination.parse(chapterUrl)?.lastPathSegment().orEmpty(),
-        "id" to itemUrl.trimEnd('/').substringAfterLast('/'),
+        "id" to extractItemId(itemUrl),
     )
 
     private companion object {

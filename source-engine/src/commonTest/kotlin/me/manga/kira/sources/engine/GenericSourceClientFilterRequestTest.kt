@@ -1,6 +1,7 @@
 package me.manga.kira.source.engine
 
 import kotlinx.coroutines.test.runTest
+import me.manga.kira.source.contracts.SourceEngineError
 import me.manga.kira.source.contracts.SourceEngineResult
 import me.manga.kira.source.contracts.SourceFilterSelections
 import me.manga.kira.source.contracts.SourceTransport
@@ -247,5 +248,28 @@ class GenericSourceClientFilterRequestTest {
             val http = RecordingHttp()
             client(listOf(sort(default = "latest")), http).home(1)
             assertEquals("https://f.test/h", http.requests.single().url)
+        }
+
+    @Test
+    fun header_filter_with_control_chars_fails_closed_without_issuing_a_request() =
+        runTest {
+            val http = RecordingHttp()
+            val filters =
+                listOf(
+                    FilterDefinition(
+                        id = "lang",
+                        label = "Language",
+                        type = "text",
+                        request = FilterRequestSpec(target = "header", param = "X-Content-Lang"),
+                    ),
+                )
+            val result =
+                client(filters, http).search(
+                    query = "q",
+                    page = 1,
+                    filters = SourceFilterSelections(mapOf("lang" to listOf("ar\r\nX-Injected: evil"))),
+                )
+            assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), result)
+            assertEquals(emptyList(), http.requests)
         }
 }
