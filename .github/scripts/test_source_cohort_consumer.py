@@ -260,7 +260,7 @@ class SourceCohortConsumerTests(fixtures.OwnedFixture):
                 root.mkdir(mode=0o700)
                 for name in ("app", "backend", "diagnostics"):
                     (root / name).mkdir(mode=0o700)
-                job = caller.common.Runtime(self.root / "control", self.root / "app-source", root, {}, "apple")
+                job = caller.common.Runtime(self.root / "control", self.root / "app-source", root, {}, "linux")
                 caller.owned.write_json(root / "owner.json", job.owner())
                 events = []
 
@@ -274,13 +274,11 @@ class SourceCohortConsumerTests(fixtures.OwnedFixture):
                     raise policy.Refusal("synthetic missing fixture socket evidence")
 
                 with mock.patch.object(caller, "stop_owned", side_effect=stop), \
-                        mock.patch.object(caller, "fixture", side_effect=fixture), \
-                        mock.patch.object(caller, "native_cleanup", side_effect=lambda *args: events.append("native-bootstrap")):
+                        mock.patch.object(caller, "fixture", side_effect=fixture):
                     with self.assertRaises(policy.Refusal):
                         caller.finalize(job, {})
-                expected = ["app-workers", "backend-workers", "fixture-cleanup"]
-                self.assertEqual(events, expected if worker_fails else expected + ["native-bootstrap"])
-                failures = ["app-workers", "fixture-cleanup", "native-blocked-by-app-workers"] if worker_fails else ["fixture-cleanup"]
+                self.assertEqual(events, ["app-workers", "backend-workers", "fixture-cleanup"])
+                failures = ["app-workers", "fixture-cleanup"] if worker_fails else ["fixture-cleanup"]
                 self.assertEqual(json.loads((root / "diagnostics/finalize-result.json").read_text()), {"failures": failures})
                 self.assertFalse((root / "diagnostics/cleanup-ready.json").exists())
 
@@ -288,20 +286,26 @@ class SourceCohortConsumerTests(fixtures.OwnedFixture):
         workflow = Path(__file__).parents[1] / "workflows/source-cohort-consumer-check.yml"
         selected = json.loads(next(line.strip() for line in workflow.read_text().splitlines() if line.startswith('    {"')))
         caller.owned.write_json(self.root / "selection.json", selected)
-        env = {"HOME": "/Users/runner", "JAVA_HOME": "/tool/java", "KONAN_DATA_DIR": str(self.root / "konan"),
-               "GRADLE_OPTS": "-Dkonan.data.dir=" + str(self.root / "konan"),
+        env = {"HOME": "/home/runner", "JAVA_HOME": "/tool/java",
+               "XTOOL_WORK": str(self.root / "darwinkit-kmp"),
+               "DARWINKIT_KMP_INIT_SCRIPT": str(self.root / "repos.init.gradle"),
+               "APPLE_TOOLCHAIN": str(self.root / "apple-toolchain"),
                "GITHUB_TOKEN": "synthetic-not-a-credential", "JAVA_TOOL_OPTIONS": "synthetic-ambient-override"}
         for phase in ("apple", "linux"):
             with self.subTest(phase=phase):
                 job = caller.common.Runtime(self.root / "control", self.root / "app-source", self.root, {}, phase)
                 child = caller.child_environment(job, "app", env)
-                self.assertEqual(child["HOME"], env["HOME"] if phase == "apple" else str(self.root / "app/home"))
+                self.assertEqual(child["HOME"], str(self.root / "app/home"))
                 self.assertEqual(child["GRADLE_USER_HOME"], str(self.root / "app/gradle"))
                 self.assertEqual(child["TMPDIR"], str(self.root / "app/tmp"))
                 self.assertNotIn("GITHUB_TOKEN", child)
                 self.assertNotIn("JAVA_TOOL_OPTIONS", child)
                 if phase == "apple":
-                    self.assertEqual(child["KONAN_DATA_DIR"], env["KONAN_DATA_DIR"])
+                    self.assertEqual(child["XTOOL_WORK"], env["XTOOL_WORK"])
+                    self.assertEqual(child["DARWINKIT_KMP_INIT_SCRIPT"], env["DARWINKIT_KMP_INIT_SCRIPT"])
+                    self.assertTrue(child["PATH"].startswith(env["APPLE_TOOLCHAIN"] + "/bin:"))
+                else:
+                    self.assertNotIn("XTOOL_WORK", child)
 
     def test_xml_uses_case_identity_for_jvm_display_and_native_task_names(self):
         for task, name, display, prefix, suffix in (

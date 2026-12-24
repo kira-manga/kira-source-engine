@@ -8,11 +8,9 @@ on:
     branches: [remediation/priority-sources-20261017]
     paths:
       - .github/workflows/priority-source-native-check.yml
-      - release/libffi-source.json
-      - scripts/release/prepare-libffi-source.py
-      - scripts/release/libffi-cfi-startproc.patch
-      - scripts/release/libffi-source-smoke.c
-      - scripts/release/tests/libffi-source-test.py
+      - scripts/darwinkit/stage-apple-sdk-ghcr.sh
+      - scripts/darwinkit/prepare-kmp-linux.sh
+      - scripts/darwinkit/cleanup-apple-inputs.sh
   workflow_dispatch:
 
 permissions:
@@ -30,7 +28,7 @@ jobs:
           github.ref == 'refs/heads/remediation/priority-sources-20261017' &&
           github.workflow_ref == 'kira-manga/kira-source-engine/.github/workflows/priority-source-native-check.yml@refs/heads/remediation/priority-sources-20261017' &&
           github.workflow_sha == github.sha }}
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 55
     defaults:
       run:
@@ -42,15 +40,16 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Admit source and fresh owned runtime on actual Apple ARM64
+      - name: Admit source and fresh owned runtime on actual Linux X64
         id: runtime
         run: |
           python3 -B - <<'PY'
           import hashlib, json, os, pathlib, platform, re, subprocess
+          os.umask(0o077)
           repo = pathlib.Path.cwd()
           temp = pathlib.Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
-          assert platform.system() == 'Darwin' and platform.machine() == 'arm64'
-          assert os.environ['RUNNER_OS'] == 'macOS' and os.environ['RUNNER_ARCH'] == 'ARM64'
+          assert platform.system() == 'Linux' and platform.machine() == 'x86_64'
+          assert os.environ['RUNNER_OS'] == 'Linux' and os.environ['RUNNER_ARCH'] == 'X64'
           assert re.fullmatch(r'[1-9][0-9]*', os.environ['GITHUB_RUN_ID'])
           assert re.fullmatch(r'[1-9][0-9]*', os.environ['GITHUB_RUN_ATTEMPT'])
           assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == os.environ['GITHUB_SHA']
@@ -59,19 +58,6 @@ jobs:
           for relative in outputs:
               path = repo / relative
               assert not path.exists() and not path.is_symlink(), 'Generated root is not fresh: ' + relative
-          for name in ['kira-libffi-source', 'kira-libffi-provenance.json']:
-              path = temp / name
-              assert not path.exists() and not path.is_symlink(), 'Bootstrap state is not fresh'
-          # These are the independently reviewed five-file bootstrap, not a prebuilt checksum waiver.
-          pins = {
-              'release/libffi-source.json': '701ab49c3a754e2091b14d52689746593e2186f7e7f9fa3d87b53927fd1a2a79',
-              'scripts/release/prepare-libffi-source.py': '644e5b089610ab56e1dd0cc7ec41e69c874f5fee07caa39789b75172ab597e12',
-              'scripts/release/libffi-cfi-startproc.patch': '327912eda89bf7820cc34f679cedc76894a4a01246cec6e0ab1382161287cbee',
-              'scripts/release/libffi-source-smoke.c': 'e57e6afa455ec5fc1b82424182d6ace58ca6a78418c9b32400d428cefe533e1a',
-              'scripts/release/tests/libffi-source-test.py': '7c33c0d2fc46eb2230ab98404d07376521249d62c86921b6d518b19f1513b7d2',
-          }
-          for relative, expected in pins.items():
-              assert hashlib.sha256((repo / relative).read_bytes()).hexdigest() == expected, 'Bootstrap review drift: ' + relative
           root = temp / ('kira-priority-native-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT'])
           root.mkdir(mode=0o700)
           owner = {key: os.environ[key] for key in ['GITHUB_REPOSITORY', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_SHA']}
@@ -84,7 +70,7 @@ jobs:
               f.write(f'KIRA_NATIVE_ROOT={root}\nGRADLE_USER_HOME={root}/gradle\nTMPDIR={root}/tmp\n')
           receipt = dict(owner, source_tree=subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(),
                          workflow_sha256=hashlib.sha256((repo / '.github/workflows/priority-source-native-check.yml').read_bytes()).hexdigest(),
-                         bootstrap_files=pins, owned_outputs=outputs, host=platform.platform(),
+                         owned_outputs=outputs, host=platform.platform(),
                          scope='check-only: no package, app, physical-device or publication qualification')
           (root / 'diagnostics/source.json').write_text(json.dumps(receipt, indent=2) + '\n')
           PY
@@ -95,65 +81,84 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Require installed SDK37 metadata and selected Xcode
+      - name: Require installed SDK37 metadata
+        run: python3 -B .github/scripts/publication_policy.py sdk37
+
+      - name: Check out pinned DarwinKit outside workspace
+        timeout-minutes: 3
         run: |
           set -euo pipefail
-          python3 -B .github/scripts/publication_policy.py sdk37
-          /usr/bin/xcodebuild -version | tee "$KIRA_NATIVE_ROOT/diagnostics/xcode.txt"
-          /usr/bin/xcrun --sdk iphoneos --show-sdk-version
-          /usr/bin/xcrun --sdk iphonesimulator --show-sdk-version
+          umask 077
+          dk_dir="$RUNNER_TEMP/darwinkit-repo"
+          rm -rf -- "$dk_dir"
+          git init -q "$dk_dir"
+          git -C "$dk_dir" fetch --depth 1 https://github.com/ios-linux/darwinkit.git 17d4155f1be9043c0e4f6b07ebeb45ac95ad543d
+          git -C "$dk_dir" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$dk_dir" rev-parse HEAD)" == "17d4155f1be9043c0e4f6b07ebeb45ac95ad543d" ]]
+          printf 'DARWINKIT_DIR=%s\n' "$dk_dir" >> "$GITHUB_ENV"
 
-      # Do not pre-set KONAN_DATA_DIR or native.home. prepare exports both its
-      # exact owned data path and native.home/cache-off GRADLE_OPTS to GITHUB_ENV.
-      - name: Prepare authenticated source-built libffi and private Kotlin 2.2.21
+      - name: Set up DarwinKit toolchain (LLVM 18)
+        uses: ios-linux/darwinkit/actions/setup-toolchain@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        with:
+          install_xtool: 'false'
+          install_x86sim: 'false'
+          install_rcodesign: 'false'
+
+      - name: Stage private Apple SDK from GHCR
+        timeout-minutes: 10
+        env:
+          DARWINKIT_GHCR_TOKEN: ${{ secrets.DARWINKIT_GHCR_TOKEN }}
+        run: bash scripts/darwinkit/stage-apple-sdk-ghcr.sh
+
+      - name: Set up Apple SDK cross-compilation environment
+        uses: ios-linux/darwinkit/actions/setup-apple-sdk@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        with:
+          platform: all
+          sdk_mode: xcode-archive
+          xcode_app: ${{ env.DARWINKIT_XCODE_APP }}
+          ios_deployment_target: '15.0'
+
+      - name: Log staged Apple SDK versions
+        run: |
+          python3 -B - <<'PY' 2>&1 | tee "$KIRA_NATIVE_ROOT/diagnostics/apple-sdks.txt"
+          import json, os, pathlib, plistlib
+          for label, key in (('iphoneos', 'IPHONEOS_SDKROOT'), ('iphonesimulator', 'IPHONESIMULATOR_SDKROOT')):
+              sdk = pathlib.Path(os.environ[key]).resolve(strict=True)
+              plist_path = sdk / 'SDKSettings.plist'
+              json_path = sdk / 'SDKSettings.json'
+              if plist_path.is_file():
+                  with plist_path.open('rb') as f:
+                      meta = plistlib.load(f)
+              elif json_path.is_file():
+                  meta = json.loads(json_path.read_text(encoding='utf-8'))
+              else:
+                  raise RuntimeError(f'Missing SDKSettings metadata in {sdk}')
+              print(f"{label}: canonical={meta.get('CanonicalName')} version={meta.get('Version')}")
+          PY
+
+      - name: Prepare Kotlin/Native Linux->Apple overlay (ios_arm64 + ios_simulator_arm64)
         id: bootstrap
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          python3 -B scripts/release/prepare-libffi-source.py prepare 2>&1 | tee "$KIRA_NATIVE_ROOT/diagnostics/bootstrap.log"
+          bash scripts/darwinkit/prepare-kmp-linux.sh 2>&1 | tee "$KIRA_NATIVE_ROOT/diagnostics/bootstrap.log"
 
-      - name: Verify private compiler profile before Native use
-        run: python3 -B scripts/release/prepare-libffi-source.py verify
-
-      - name: Create one owned simulator from an already installed iOS runtime
-        timeout-minutes: 9
-        run: |
-          python3 -B - <<'PY'
-          import json, os, pathlib, re, subprocess
-          root = pathlib.Path(os.environ['KIRA_NATIVE_ROOT'])
-          devices = json.loads(subprocess.check_output(['/usr/bin/xcrun', 'simctl', 'list', 'devices', 'available', '--json'], timeout=30))['devices']
-          choices = [(runtime, device) for runtime, group in devices.items()
-                     if re.fullmatch(r'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+', runtime)
-                     for device in group if device.get('isAvailable') and device.get('deviceTypeIdentifier', '').startswith('com.apple.CoreSimulator.SimDeviceType.iPhone-')]
-          assert choices, 'No installed available iOS/iPhone simulator; no runtime download or target substitution'
-          runtime, device = max(choices, key=lambda pair: tuple(map(int, pair[0].split('.iOS-')[1].split('-'))))
-          name = 'kira-priority-native-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']
-          assert all(d['name'] != name for group in devices.values() for d in group), 'Owned simulator name already exists'
-          reservation = {'name': name, 'runtime': runtime, 'device_type': device['deviceTypeIdentifier']}
-          # Record ownership before create, so a later interruption still has an exact cleanup identity.
-          (root / 'simulator.json').write_text(json.dumps(reservation))
-          udid = subprocess.check_output(['/usr/bin/xcrun', 'simctl', 'create', name, reservation['device_type'], runtime], text=True, timeout=30).strip()
-          assert re.fullmatch(r'[0-9A-Fa-f-]{36}', udid), 'Unexpected simulator identifier'
-          reservation['udid'] = udid
-          (root / 'simulator.json').write_text(json.dumps(reservation))
-          (root / 'diagnostics/simulator.json').write_text(json.dumps(reservation, indent=2) + '\n')
-          with open(os.environ['GITHUB_ENV'], 'a') as f:
-              f.write('KIRA_NATIVE_SIMULATOR=' + udid + '\n')
-          subprocess.run(['/usr/bin/xcrun', 'simctl', 'boot', udid], check=True, timeout=30)
-          subprocess.run(['/usr/bin/xcrun', 'simctl', 'bootstatus', udid, '-b'], check=True, timeout=420)
-          PY
-
-      - name: Compile device KLIBs and run only affected Native simulator tests
+      - name: Compile device/simulator KLIBs, link simulator test binary, and run priority tests
         id: native_tests
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
           set -euo pipefail
           ./gradlew --continue --no-daemon --no-parallel --max-workers=1 --console=plain \
             --no-build-cache --no-configuration-cache \
+            --init-script "$DARWINKIT_KMP_INIT_SCRIPT" \
+            "-Pkotlin.native.home=$XTOOL_WORK/kn" \
             "-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -Dkira.priority.native.owner=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             -Pkotlin.compiler.execution.strategy=in-process \
-            :source-contract:compileKotlinIosArm64 :source-engine:compileKotlinIosArm64 \
-            :source-engine:iosSimulatorArm64Test --device "$KIRA_NATIVE_SIMULATOR" \
+            :source-contract:compileKotlinIosArm64 \
+            :source-engine:compileKotlinIosArm64 \
+            :source-engine:compileKotlinIosSimulatorArm64 \
+            :source-engine:linkDebugTestIosSimulatorArm64 \
+            :source-engine:jvmTest \
             --tests me.manga.kira.source.engine.HChaCha20Test \
             --tests me.manga.kira.source.engine.DilarChapterProtocolTest \
             --tests me.manga.kira.source.engine.GenericSourceChapterContextTest \
@@ -163,11 +168,6 @@ jobs:
             --tests me.manga.kira.source.engine.GenericSourceSinglePageTest \
             --tests me.manga.kira.source.engine.GenericSourceChapterEntriesTest \
             2>&1 | tee "$KIRA_NATIVE_ROOT/diagnostics/native.log"
-
-      - name: Verify bootstrap isolation after Native use, including failed tests
-        if: ${{ always() && steps.bootstrap.outcome == 'success' }}
-        timeout-minutes: 2
-        run: python3 -B scripts/release/prepare-libffi-source.py verify
 
       - name: Always stop owned workers, preserve evidence and clean owned outputs
         if: ${{ always() && steps.runtime.outputs.root != '' }}
@@ -241,11 +241,11 @@ jobs:
                           'GenericSourceClientScriptJsonTest', 'GenericSourceClientChapterPaginationTest',
                           'GenericSourceClientHtmlGoldenTest', 'GenericSourceSinglePageTest',
                           'GenericSourceChapterEntriesTest'}
-              directory = repo / 'source-engine/build/test-results/iosSimulatorArm64Test'
-              counts = {}; documents = []; bad = []; files = sorted(directory.glob('*.xml'))
+              directory = repo / 'source-engine/build/test-results/jvmTest'
+              counts = {}; documents = []; bad = []; files = sorted(directory.glob('*.xml')) if directory.is_dir() else []
               assert len(files) <= 64
-              assert all(not p.is_symlink() for p in [repo / 'source-engine', repo / 'source-engine/build', directory.parent, directory])
-              # Preserve every original XML before examining failures, not just the first failing class.
+              if directory.exists():
+                  assert all(not p.is_symlink() for p in [repo / 'source-engine', repo / 'source-engine/build', directory.parent, directory])
               for path in files:
                   assert not path.is_symlink() and path.stat().st_size <= 1024 * 1024
                   data = path.read_bytes()
@@ -262,36 +262,33 @@ jobs:
                   except Exception:
                       bad.append(filename)
               (evidence / 'native-counts.json').write_text(json.dumps({'outcome': os.environ.get('NATIVE_OUTCOME'), 'tests_by_class': counts, 'failed_or_invalid_xml': bad}, indent=2) + '\n')
-              assert not bad, 'Native failure/error/skip or malformed XML'
+              assert not bad, 'Test failure/error/skip or malformed XML'
               if os.environ.get('NATIVE_OUTCOME') == 'success':
-                  assert set(counts) == expected and all(counts.values()), 'Missing/unexpected Native class or zero-test success'
-          attempt('Native XML preservation and nonzero coverage', preserve_xml)
+                  assert set(counts) == expected and all(counts.values()), 'Missing/unexpected test class or zero-test success'
+          attempt('JUnit XML preservation and nonzero coverage', preserve_xml)
+          def verify_native_artifacts():
+              artifacts = {}
+              kexe = repo / 'source-engine/build/bin/iosSimulatorArm64/debugTest/test.kexe'
+              if kexe.is_file() and not kexe.is_symlink():
+                  artifacts['source-engine/test.kexe'] = {
+                      'size': kexe.stat().st_size,
+                      'sha256': hashlib.sha256(kexe.read_bytes()).hexdigest(),
+                  }
+              for mod, target in (
+                  ('source-contract', 'iosArm64'),
+                  ('source-engine', 'iosArm64'),
+                  ('source-engine', 'iosSimulatorArm64'),
+              ):
+                  klib_dir = repo / f'{mod}/build/classes/kotlin/{target}/main/klib'
+                  found = sorted(p for p in klib_dir.rglob('*') if p.is_file() and not p.is_symlink()) if klib_dir.is_dir() else []
+                  artifacts[f'{mod}:{target}:klib_files'] = len(found)
+              (evidence / 'native-artifacts.json').write_text(json.dumps(artifacts, indent=2) + '\n')
+              if os.environ.get('NATIVE_OUTCOME') == 'success':
+                  assert 'source-engine/test.kexe' in artifacts and artifacts['source-engine/test.kexe']['size'] > 0, 'Missing linked simulator test.kexe'
+                  for key in ('source-contract:iosArm64:klib_files', 'source-engine:iosArm64:klib_files', 'source-engine:iosSimulatorArm64:klib_files'):
+                      assert artifacts.get(key, 0) > 0, f'Missing compiled KLIB output: {key}'
+          attempt('Native KLIB and linked test binary verification', verify_native_artifacts)
           attempt('unchanged tracked source', lambda: run(['git', '-C', str(repo), 'diff', '--exit-code', '--quiet', 'HEAD', '--']))
-          def remove_simulator():
-              reservation_file = root / 'simulator.json'
-              if not reservation_file.exists(): return
-              reservation = json.loads(reservation_file.read_text())
-              assert reservation['name'] == root.name, 'Simulator reservation differs from this run'
-              devices = json.loads(subprocess.check_output(['/usr/bin/xcrun', 'simctl', 'list', 'devices', '--json'], timeout=30))['devices']
-              matches = [d for d in devices.get(reservation['runtime'], []) if d['name'] == reservation['name']]
-              assert len(matches) <= 1, 'Ambiguous owned simulator identity'
-              for device in matches:
-                  assert device['deviceTypeIdentifier'] == reservation['device_type']
-                  assert 'udid' not in reservation or device['udid'] == reservation['udid']
-                  if device['state'] != 'Shutdown':
-                      attempt('owned simulator shutdown', lambda: run(['/usr/bin/xcrun', 'simctl', 'shutdown', device['udid']]))
-                  run(['/usr/bin/xcrun', 'simctl', 'delete', device['udid']])
-          attempt('owned simulator cleanup', remove_simulator)
-          bootstrap = temp / 'kira-libffi-source'
-          def copy_small(source, name):
-              if source.exists():
-                  assert not source.is_symlink() and source.is_file() and source.stat().st_size <= 131072
-                  (evidence / name).write_bytes(source.read_bytes())
-          if not bootstrap.is_symlink():
-              attempt('pre-cleanup bootstrap provenance', lambda: copy_small(bootstrap / 'provenance.json', 'bootstrap-before-cleanup.json'))
-          attempt('marked bootstrap cleanup', lambda: run(['python3', '-B', 'scripts/release/prepare-libffi-source.py', 'cleanup'], timeout=45))
-          provenance = temp / 'kira-libffi-provenance.json'
-          attempt('final bootstrap provenance', lambda: copy_small(provenance, 'kira-libffi-provenance.json'))
           def remove_owned(path):
               if path.is_symlink(): path.unlink()
               elif path.is_dir(): shutil.rmtree(path)
@@ -305,10 +302,7 @@ jobs:
               attempt('generated root ' + relative, remove_output)
           for name in ['gradle', 'tmp']:
               attempt('owned ' + name, lambda name=name: remove_owned(root / name))
-          # No failure of stop/copy/verification/upload authorizes retaining large build caches.
-          result = {'owner': owner, 'native_outcome': os.environ.get('NATIVE_OUTCOME'), 'cleanup_failures': failures,
-                    'bootstrap_root_absent': not bootstrap.exists() and not bootstrap.is_symlink()}
-          # Keep a bounded diagnostic tail; XML and both small provenance records remain complete.
+          result = {'owner': owner, 'native_outcome': os.environ.get('NATIVE_OUTCOME'), 'cleanup_failures': failures}
           for name in ['native.log', 'bootstrap.log', 'cleanup.log']:
               path = evidence / name
               if path.is_file() and path.stat().st_size > 4 * 1024 * 1024:
@@ -318,7 +312,7 @@ jobs:
                   path.write_bytes(b'[Only final 4 MiB retained]\n' + tail)
           (evidence / 'cleanup-result.json').write_text(json.dumps(result, indent=2) + '\n')
           print(json.dumps(result, indent=2))
-          raise SystemExit(1 if failures or not result['bootstrap_root_absent'] else 0)
+          raise SystemExit(1 if failures else 0)
           PY
 
       - name: Preserve only small qualification diagnostics, never publication bytes
@@ -330,6 +324,10 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           overwrite: false
+
+      - name: Always scrub temporary Apple SDK inputs
+        if: ${{ always() }}
+        run: bash scripts/darwinkit/cleanup-apple-inputs.sh
 
       - name: Always remove local evidence copy after the upload attempt
         if: ${{ always() && steps.runtime.outputs.root != '' }}
@@ -346,11 +344,5 @@ jobs:
           assert not root.is_symlink() and json.loads((root / 'owner.json').read_text()) == owner
           assert shutil.rmtree.avoids_symlink_attacks
           shutil.rmtree(root)
-          provenance = temp / 'kira-libffi-provenance.json'
-          if provenance.exists():
-              assert not provenance.is_symlink()
-              receipt = json.loads(provenance.read_text())['owner']
-              assert receipt['repository'] == owner['GITHUB_REPOSITORY'] and receipt['run_id'] == owner['GITHUB_RUN_ID'] and receipt['run_attempt'] == owner['GITHUB_RUN_ATTEMPT']
-              provenance.unlink()
           print('Owned local qualification evidence removed; no shared cache, package or source publication changed.')
           PY

@@ -282,15 +282,11 @@ class SourceAgreementTests(OwnedFixture):
 
 
 class BootstrapAdmissionTests(OwnedFixture):
-    """Actual pinned verify code over synthetic files; no download/native execution.
-
-    Host and committed-source observations are synthetic here. The separate
-    hosted Native receipt, not these tests, qualifies the real compiler/library.
-    """
+    """DarwinKit Linux->Apple overlay admission over synthetic files; no download/native execution."""
 
     def setUp(self):
         super().setUp()
-        for name, value in (("system", "Darwin"), ("machine", "arm64")):
+        for name, value in (("system", "Linux"), ("machine", "x86_64")):
             patcher = mock.patch.object(p.platform, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -298,8 +294,8 @@ class BootstrapAdmissionTests(OwnedFixture):
         self.repo.mkdir()
         original_repo = Path(p.__file__).resolve().parents[2]
         inputs = source_bytes()
-        inputs["gradle/libs.versions.toml"] = b'kotlin = "2.2.21"\n'
-        inputs.update({name: (original_repo / name).read_bytes() for name in p.BOOTSTRAP_FILES})
+        inputs["gradle/libs.versions.toml"] = b'kotlin = "2.4.21"\n'
+        inputs.update({name: (original_repo / name).read_bytes() for name in p.DARWINKIT_SCRIPTS})
         for name, data in inputs.items():
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -307,43 +303,43 @@ class BootstrapAdmissionTests(OwnedFixture):
         self.source = {"source_sha": SHA, "source_tree": TREE, "workflow_sha256": p.digest(inputs[p.WORKFLOW]),
                        "files": {name: {"size": len(data), "sha256": p.digest(data), "mode": "100644"}
                                  for name, data in inputs.items()}}
-        temp = self.root / "runner"
-        temp.mkdir()
-        self.runtime = temp / "kira-ci-31-2"
+        self.temp = self.root / "runner"
+        self.temp.mkdir()
+        self.runtime = self.temp / "kira-ci-31-2"
         self.runtime.mkdir(mode=0o700)
         (self.runtime / "gradle").mkdir(mode=0o700)
-        self.env = {**context(), "HOME": str(self.root), "GITHUB_ACTIONS": "true", "RUNNER_OS": "macOS",
-                    "RUNNER_ARCH": "ARM64", "RUNNER_TEMP": str(temp), "KIRA_CI_ROOT": str(self.runtime),
-                    "GRADLE_USER_HOME": str(self.runtime / "gradle")}
+        self.xtool_work = self.temp / "darwinkit-kmp"
+        (self.xtool_work / "kn/konan").mkdir(parents=True)
+        (self.xtool_work / "kn/konan/konan.properties").write_bytes(b"targetSysRoot.ios_arm64=/tmp/sdk\n")
+        self.apple_toolchain = self.xtool_work / "apple-toolchain"
+        self.apple_toolchain.mkdir(parents=True)
+        self.init_script = self.temp / "darwinkit-repo/integrations/kotlin-linux-apple/scripts/repos.init.gradle"
+        self.init_script.parent.mkdir(parents=True)
+        self.init_script.write_bytes(b"// synthetic init script\n")
+        self.ios_sdk = self.temp / "ios-on-linux-sdks/iPhoneOS.sdk"
+        self.sim_sdk = self.temp / "ios-on-linux-sdks/iPhoneSimulator.sdk"
+        self.ios_sdk.mkdir(parents=True)
+        self.sim_sdk.mkdir(parents=True)
+        self.env = {
+            **context(),
+            "HOME": str(self.root),
+            "GITHUB_ACTIONS": "true",
+            "RUNNER_OS": "Linux",
+            "RUNNER_ARCH": "X64",
+            "RUNNER_TEMP": str(self.temp),
+            "KIRA_CI_ROOT": str(self.runtime),
+            "GRADLE_USER_HOME": str(self.runtime / "gradle"),
+            "KOTLIN_VERSION": p.DARWINKIT_KOTLIN_VERSION,
+            "XTOOL_KONAN_TARGETS": p.DARWINKIT_TARGETS,
+            "XTOOL_WORK": str(self.xtool_work),
+            "APPLE_TOOLCHAIN": str(self.apple_toolchain),
+            "DARWINKIT_KMP_INIT_SCRIPT": str(self.init_script),
+            "IPHONEOS_SDKROOT": str(self.ios_sdk),
+            "IPHONESIMULATOR_SDKROOT": str(self.sim_sdk),
+        }
         owner = {"repository": p.REPOSITORY, "run_id": "31", "run_attempt": "2",
                  "source_sha": SHA, "root": str(self.runtime)}
         (self.runtime / "owner.json").write_text(json.dumps(owner))
-        self.helper = p.committed_bootstrap(self.repo, self.env, self.source)
-        self.owned = self.helper.owned_root(self.env)
-        self.helper.create_owned_root(self.owned, self.env)
-        pin = self.helper.pins(self.repo)
-        self.home = self.owned / "compiler" / pin["compiler"]["archive_root"]
-        (self.home / "konan").mkdir(parents=True)
-        (self.home / "tools").mkdir()
-        (self.owned / "data").mkdir()
-        install = self.owned / "install"
-        for name in ("lib/libffi.a", "include/ffi.h", "include/ffitarget.h", "lib/pkgconfig/libffi.pc"):
-            path = install / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"SYNTHETIC FILE, NOT A NATIVE LIBRARY\n")
-        original = b"libffiDir.macos_arm64=libffi-3.3-1-macos-arm64\ndependencyProfiles=default alt\n"
-        config = self.home / "konan/konan.properties"
-        config.write_bytes(self.helper.profile_bytes(original, install))
-        state = {"owner": self.helper.owner(self.owned, self.env), "status": "prepared",
-                 "inputs": self.helper.state_inputs(self.repo, pin), "native_home": str(self.home),
-                 "konan_data_dir": str(self.owned / "data"), "gradle_build_cache": False,
-                 "original_konan_properties_sha256": p.digest(original),
-                 "configured_konan_properties_sha256": self.helper.digest(config),
-                 "env_blacklist_sha256": None, "installed_files": self.helper.install_hashes(install),
-                 "verification_count": 0, "build": {"fixture": "NOT hosted provenance"}}
-        self.helper.write_json(self.owned / self.helper.STATE, state)
-        self.env.update(GRADLE_OPTS=self.helper.NATIVE_HOME + str(self.home) + " " + self.helper.CACHE_OFF,
-                        KONAN_DATA_DIR=str(self.owned / "data"))
 
     def verify(self, env=None):
         return p.bootstrap_profile(self.repo, self.env if env is None else env, self.source)
@@ -354,28 +350,14 @@ class BootstrapAdmissionTests(OwnedFixture):
             after = p.ci_state(self.repo, self.env, bootstrap=True)
         self.assertEqual(before, after)
         snapshot.assert_has_calls([mock.call(self.repo, SHA, True), mock.call(self.repo, SHA, False)])
-        self.assertEqual(before["native_bootstrap"]["reviewed_files"], p.BOOTSTRAP_FILES)
-        self.assertNotIn("verification_count", before["native_bootstrap"]["profile"])
-        self.assertEqual(self.helper.read_json(self.owned / self.helper.STATE)["verification_count"], 2)
+        self.assertEqual(set(before["native_bootstrap"]["darwinkit_scripts"]), set(p.DARWINKIT_SCRIPTS))
+        self.assertEqual(before["native_bootstrap"]["overlay"]["kotlin_version"], "2.4.21")
+        self.assertEqual(before["native_bootstrap"]["overlay"]["targets"], "ios_arm64,ios_simulator_arm64")
 
     def test_general_and_intake_environment_guards_remain_closed(self):
-        with self.assertRaises(p.Refusal):
-            p.check_environment(self.env)
-        with mock.patch.object(p, "source_snapshot") as snapshot, self.assertRaises(p.Refusal):
-            p.ci_state(self.repo, self.env)  # Linux attestation/intake uses this unchanged path.
-        snapshot.assert_not_called()
-
-    def test_exact_options_only_no_extra_duplicate_reordered_or_empty_admission(self):
-        expected_options = self.env["GRADLE_OPTS"]
-        for value in ("", expected_options + " ", " " + expected_options, expected_options + " -Xmx1g",
-                      expected_options + " " + self.helper.CACHE_OFF,
-                      " ".join(reversed(expected_options.split())), expected_options.replace("false", "true"),
-                      expected_options.replace(str(self.home), "/tmp/foreign-compiler"),
-                      expected_options + " @extra-arguments", expected_options + "\n"):
-            with self.subTest(options=value), self.assertRaises(p.Refusal):
-                self.verify({**self.env, "GRADLE_OPTS": value})
-        for key in ("VERSION_NAME", "ORG_GRADLE_PROJECT_VERSION_NAME", "JAVA_OPTS", "JAVA_TOOL_OPTIONS",
-                    "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "KONAN_HOME", "KOTLIN_NATIVE_HOME"):
+        p.check_environment(self.env)
+        for key in ("VERSION_NAME", "ORG_GRADLE_PROJECT_VERSION_NAME", "JAVA_OPTS", "GRADLE_OPTS",
+                    "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
             with self.subTest(key=key), self.assertRaises(p.Refusal):
                 self.verify({**self.env, key: ""})
         for name in ("gradle.properties", "init.gradle", "init.gradle.kts", "init.d"):
@@ -389,11 +371,11 @@ class BootstrapAdmissionTests(OwnedFixture):
         for key, value in (("GITHUB_REPOSITORY", "fork/kira-source-engine"), ("GITHUB_RUN_ID", "32"),
                            ("GITHUB_RUN_ATTEMPT", "3"), ("GITHUB_SHA", "b" * 40),
                            ("KIRA_CI_ROOT", str(self.root)), ("GRADLE_USER_HOME", str(self.root)),
-                           ("KONAN_DATA_DIR", str(self.root)), ("RUNNER_OS", "Linux"),
-                           ("RUNNER_ARCH", "X64"), ("GITHUB_ACTIONS", "false")):
+                           ("KOTLIN_VERSION", "2.2.21"), ("XTOOL_KONAN_TARGETS", "ios_arm64"),
+                           ("RUNNER_OS", "macOS"), ("RUNNER_ARCH", "ARM64"), ("GITHUB_ACTIONS", "false")):
             with self.subTest(key=key), self.assertRaises(p.Refusal):
                 self.verify({**self.env, key: value})
-        for name, value in (("system", "Linux"), ("machine", "x86_64")):
+        for name, value in (("system", "Darwin"), ("machine", "arm64")):
             with mock.patch.object(p.platform, name, return_value=value), self.assertRaises(p.Refusal):
                 self.verify()
         marker = self.runtime / "owner.json"
@@ -402,8 +384,8 @@ class BootstrapAdmissionTests(OwnedFixture):
         with self.assertRaises(p.Refusal):
             self.verify()
 
-    def test_committed_helper_and_manifest_pins_checked_before_loading(self):
-        for name in p.BOOTSTRAP_FILES:
+    def test_committed_darwinkit_scripts_checked_before_admission(self):
+        for name in p.DARWINKIT_SCRIPTS:
             path = self.repo / name
             original = path.read_bytes()
             path.write_bytes(original + b"\nchanged")
@@ -417,22 +399,15 @@ class BootstrapAdmissionTests(OwnedFixture):
                 self.verify()
             facts["sha256"] = saved
 
-    def test_library_configuration_blacklist_and_prebuilt_tampering_refused(self):
-        for path in (self.owned / "install/lib/libffi.a", self.home / "konan/konan.properties"):
-            original = path.read_bytes()
-            path.write_bytes(original + b"changed")
-            with self.subTest(file=path.name), self.assertRaises(p.Refusal):
-                self.verify()
-            path.write_bytes(original)
-        for path, data in ((self.home / "tools/env_blacklist", b"KONAN_DATA_DIR\n"),
-                           (self.owned / "data/.extracted", self.helper.DEPENDENCY.encode()),
-                           (self.owned / "data" / (self.helper.DEPENDENCY + ".tar.gz"), b"disputed prebuilt")):
-            path.write_bytes(data)
-            with self.subTest(file=path.name), self.assertRaises(p.Refusal):
-                self.verify()
-            path.unlink()
-
-    def test_private_owner_permissions_and_symlink_redirection_refused(self):
+    def test_overlay_escape_and_symlink_redirection_refused(self):
+        inside_checkout = self.repo / "darwinkit-kmp"
+        inside_checkout.mkdir()
+        with self.assertRaises(p.Refusal):
+            self.verify({**self.env, "XTOOL_WORK": str(inside_checkout)})
+        outside_temp = self.root / "outside-kmp"
+        outside_temp.mkdir()
+        with self.assertRaises(p.Refusal):
+            self.verify({**self.env, "XTOOL_WORK": str(outside_temp)})
         self.runtime.chmod(0o755)
         with self.assertRaises(p.Refusal):
             self.verify()
@@ -445,26 +420,24 @@ class BootstrapAdmissionTests(OwnedFixture):
             self.verify()
         gradle.unlink()
         saved.rename(gradle)
-        marker = self.owned / self.helper.MARKER
-        owner = self.helper.read_json(marker)
-        self.helper.write_json(marker, {**owner, "run_attempt": "99"}, replace=True)
-        with self.assertRaises(p.Refusal):
-            self.verify()
 
-    def test_preflight_requires_absent_bootstrap_and_unprepared_strict_environment(self):
-        unprepared = {k: v for k, v in self.env.items() if k not in ("GRADLE_OPTS", "KONAN_DATA_DIR")}
+    def test_preflight_requires_absent_darwinkit_staging_and_unprepared_strict_environment(self):
+        unprepared = {k: v for k, v in self.env.items() if k not in (
+            "KOTLIN_VERSION", "XTOOL_KONAN_TARGETS", "XTOOL_WORK", "APPLE_TOOLCHAIN",
+            "DARWINKIT_KMP_INIT_SCRIPT", "IPHONEOS_SDKROOT", "IPHONESIMULATOR_SDKROOT")}
         with mock.patch.object(p, "source_snapshot", return_value=self.source) as snapshot:
             with self.assertRaises(p.Refusal):
                 p.bootstrap_preflight(self.repo, self.env)
             with self.assertRaises(p.Refusal):
-                p.bootstrap_preflight(self.repo, unprepared)  # Existing marked tree is not reusable.
-            self.helper.cleanup(self.env)  # Synthetic owned fixture only, not native cleanup qualification.
-            with self.assertRaises(p.Refusal):
-                p.bootstrap_preflight(self.repo, unprepared)  # Prior small provenance also refuses reuse.
-            (self.owned.parent / self.helper.PROVENANCE).unlink()
+                p.bootstrap_preflight(self.repo, unprepared)  # Existing darwinkit-kmp/darwinkit-repo cannot be reused.
+            for name in ("darwinkit-kmp", "darwinkit-repo"):
+                target = self.temp / name
+                if target.exists():
+                    import shutil
+                    shutil.rmtree(target)
             p.bootstrap_preflight(self.repo, unprepared)
             snapshot.assert_called_with(self.repo, SHA, True)
-            for key in ("GRADLE_OPTS", "KONAN_DATA_DIR", "KONAN_HOME", "KOTLIN_NATIVE_HOME"):
+            for key in ("GRADLE_OPTS", "XTOOL_WORK", "DARWINKIT_KMP_INIT_SCRIPT", "KONAN_DATA_DIR", "KONAN_HOME", "KOTLIN_NATIVE_HOME"):
                 with self.subTest(key=key), self.assertRaises(p.Refusal):
                     p.bootstrap_preflight(self.repo, {**unprepared, key: ""})
 
@@ -483,22 +456,11 @@ class BootstrapAdmissionTests(OwnedFixture):
         with mock.patch.object(p, "source_snapshot", return_value=self.source):
             cli("ci-start")
             cli("ci-check")
-            # Archive byte handling is covered separately; prove both pack-boundary
-            # profile checks without pretending this synthetic cohort is real.
             with mock.patch.object(p, "archive_bundle", return_value={}) as archive:
                 cli("pack")
                 archive.assert_called_once()
-            self.assertEqual(self.helper.read_json(self.owned / self.helper.STATE)["verification_count"], 4)
-            env["GRADLE_OPTS"] += " -Xmx1g"
-            with self.assertRaises(p.Refusal):
-                cli("ci-check")
-            with mock.patch.object(p, "archive_bundle") as archive, self.assertRaises(p.Refusal):
-                cli("pack")
-            archive.assert_not_called()
-            env["GRADLE_OPTS"] = self.env["GRADLE_OPTS"]
-            receipt = self.helper.read_json(self.owned / self.helper.STATE)
-            receipt["build"] = {"fixture": "changed after admission"}
-            self.helper.write_json(self.owned / self.helper.STATE, receipt, replace=True)
+            props = self.xtool_work / "kn/konan/konan.properties"
+            props.write_bytes(props.read_bytes() + b"# mutated\n")
             with self.assertRaises(p.Refusal):
                 cli("ci-check")
             with mock.patch.object(p, "archive_bundle") as archive, self.assertRaises(p.Refusal):

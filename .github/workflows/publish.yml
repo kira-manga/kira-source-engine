@@ -325,7 +325,7 @@ jobs:
           github.workflow_sha == github.sha }}
     # The controller's separate audit credential is an environment secret, even before intake.
     environment: source-publication
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
       run:
@@ -369,19 +369,19 @@ jobs:
           path: ${{ steps.runtime.outputs.root }}/artifact
           merge-multiple: true
 
-      - name: Acquire only the pinned public Darwin native verifier distribution
+      - name: Acquire only the pinned public Linux native verifier distribution
         timeout-minutes: 2
         env:
           PRIVATE_ROOT: ${{ steps.runtime.outputs.root }}
         run: |
           set -euo pipefail
           umask 077
-          asset="$PRIVATE_ROOT/gh_2.100.0_macOS_arm64.zip"
+          asset="$PRIVATE_ROOT/gh_2.100.0_linux_amd64.tar.gz"
           [[ ! -e "$asset" && ! -L "$asset" ]]
           /usr/bin/curl --disable --fail --silent --show-error --location --max-redirs 2 \
             --noproxy '*' --proxy '' --proto '=https' --proto-redir '=https' \
             --max-time 60 --max-filesize 67108864 --output "$asset" \
-            https://github.com/cli/cli/releases/download/v2.100.0/gh_2.100.0_macOS_arm64.zip
+            https://github.com/cli/cli/releases/download/v2.100.0/gh_2.100.0_linux_amd64.tar.gz
           # Existing native_verify authenticates these exact bytes before extracting/executing.
 
       - name: Real fresh native intake and live publisher preflight
@@ -420,7 +420,7 @@ jobs:
     # The owner permits initiator approval; required named review and no admin bypass remain.
     environment:
       name: ${{ needs.preflight.outputs.environment }}
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 55
     permissions:
       contents: read
@@ -487,19 +487,57 @@ jobs:
           path: ${{ steps.runtime.outputs.root }}/handoff
           merge-multiple: true
 
-      - name: Reacquire the same pinned public Darwin verifier, never a PATH binary
+      - name: Reacquire the same pinned public Linux verifier, never a PATH binary
         timeout-minutes: 2
         env:
           PRIVATE_ROOT: ${{ steps.runtime.outputs.root }}
         run: |
           set -euo pipefail
           umask 077
-          asset="$PRIVATE_ROOT/gh_2.100.0_macOS_arm64.zip"
+          asset="$PRIVATE_ROOT/gh_2.100.0_linux_amd64.tar.gz"
           [[ ! -e "$asset" && ! -L "$asset" ]]
           /usr/bin/curl --disable --fail --silent --show-error --location --max-redirs 2 \
             --noproxy '*' --proxy '' --proto '=https' --proto-redir '=https' \
             --max-time 60 --max-filesize 67108864 --output "$asset" \
-            https://github.com/cli/cli/releases/download/v2.100.0/gh_2.100.0_macOS_arm64.zip
+            https://github.com/cli/cli/releases/download/v2.100.0/gh_2.100.0_linux_amd64.tar.gz
+
+      - name: Check out pinned DarwinKit outside workspace
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          umask 077
+          dk_dir="$RUNNER_TEMP/darwinkit-repo"
+          rm -rf -- "$dk_dir"
+          git init -q "$dk_dir"
+          git -C "$dk_dir" fetch --depth 1 https://github.com/ios-linux/darwinkit.git 17d4155f1be9043c0e4f6b07ebeb45ac95ad543d
+          git -C "$dk_dir" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$dk_dir" rev-parse HEAD)" == "17d4155f1be9043c0e4f6b07ebeb45ac95ad543d" ]]
+          printf 'DARWINKIT_DIR=%s\n' "$dk_dir" >> "$GITHUB_ENV"
+
+      - name: Set up DarwinKit toolchain (LLVM 18)
+        uses: ios-linux/darwinkit/actions/setup-toolchain@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        with:
+          install_xtool: 'false'
+          install_x86sim: 'false'
+          install_rcodesign: 'false'
+
+      - name: Stage private Apple SDK from GHCR
+        timeout-minutes: 10
+        env:
+          DARWINKIT_GHCR_TOKEN: ${{ secrets.DARWINKIT_GHCR_TOKEN }}
+        run: bash scripts/darwinkit/stage-apple-sdk-ghcr.sh
+
+      - name: Set up Apple SDK cross-compilation environment
+        uses: ios-linux/darwinkit/actions/setup-apple-sdk@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        with:
+          platform: all
+          sdk_mode: xcode-archive
+          xcode_app: ${{ env.DARWINKIT_XCODE_APP }}
+          ios_deployment_target: '15.0'
+
+      - name: Prepare Kotlin/Native Linux->Apple overlay (ios_arm64 + ios_simulator_arm64)
+        timeout-minutes: 15
+        run: bash scripts/darwinkit/prepare-kmp-linux.sh
 
       - name: Fresh authority and sealed-byte checks then original native publication and readback
         timeout-minutes: 42
@@ -532,3 +570,7 @@ jobs:
         if: ${{ always() && steps.runtime.outputs.root != '' }}
         timeout-minutes: 2
         run: /usr/bin/python3 -B -E -s .github/scripts/publisher_workflow.py cleanup-recheck
+
+      - name: Always scrub temporary Apple SDK inputs
+        if: ${{ always() }}
+        run: bash scripts/darwinkit/cleanup-apple-inputs.sh

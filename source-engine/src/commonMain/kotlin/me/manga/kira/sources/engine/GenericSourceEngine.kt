@@ -56,8 +56,10 @@ import me.manga.kira.source.engine.internal.UrlEncode
  * not [SourceResponse.finalUrl]. GET redirects are resolved independently against each requested
  * hop, with source headers selected before every send by immutable signed credential authority.
  *
- * The effective base URL is taken live from the active catalog projection through
- * [SourceBaseUrlProvider], falling back to [SourceConfig.baseUrl] when none is stored.
+ * The effective base URL is resolved once per public verb invocation from the active catalog
+ * projection through [SourceBaseUrlProvider], falling back to [SourceConfig.baseUrl] when none
+ * is stored, and threaded explicitly through request preparation and extraction so concurrent
+ * calls on the same engine instance cannot interfere with each other.
  */
 class GenericSourceEngine(
     private val config: SourceConfig,
@@ -74,23 +76,20 @@ class GenericSourceEngine(
     private val staticHeaders = config.headers.toMap()
     private val headerPolicy = SourceHeaderPolicy(config.baseUrl, config.imageBase, config.trustedHosts)
 
-    // The live base URL for this source, resolved (once per verb, before any extraction) from
-    // [baseUrlProvider]. A blank/absent override keeps the signed config value.
-    private var effectiveBaseUrl: String = config.baseUrl
-
     /**
-     * Refresh [effectiveBaseUrl] from the live [SourceBaseUrlProvider] before a verb's request/extraction
-     * runs. A null provider or a blank stored value keeps the frozen config baseUrl. This existing
-     * extraction state is not credential authority: the actual destination is checked independently.
+     * Resolve the effective base URL from the live [SourceBaseUrlProvider] once per verb invocation,
+     * before request preparation or extraction runs. A null provider or a blank/invalid stored value
+     * keeps the frozen config baseUrl. This extraction base is not credential authority: the actual
+     * destination is checked independently.
      */
-    private suspend fun resolveEffectiveBaseUrl() {
+    private suspend fun resolveEffectiveBaseUrl(): String {
         // The Room projection is user-editable and can contain stale values from older releases.
         // Only a real HTTP(S) origin may override the already-validated immutable descriptor.
         val live =
             baseUrlProvider
                 ?.baseUrlFor(config.api)
                 ?.takeIf(::isValidSourceBaseUrl)
-        effectiveBaseUrl = live ?: config.baseUrl
+        return live ?: config.baseUrl
     }
 
     override suspend fun home(page: Int): SourceEngineResult<List<SourceListItem>> = withFailureBoundary {
@@ -119,8 +118,10 @@ class GenericSourceEngine(
     override suspend fun details(manga: SourceMangaRef): SourceEngineResult<SourceDetails> = withFailureBoundary {
         val endpoint = config.endpoints["details"]
             ?: return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("endpoint:details"))
-        resolveEffectiveBaseUrl()
-        val base = runRequest(endpoint, vars(itemUrl = manga.url)) { resp -> detailsFrom(manga, endpoint, resp.body) }
+        val baseUrl = resolveEffectiveBaseUrl()
+        val base = runRequest(endpoint, vars(baseUrl = baseUrl, itemUrl = manga.url)) { resp ->
+            detailsFrom(manga, endpoint, resp.body, baseUrl)
+        }
         // Some sources serve manga metadata and chapters through two distinct endpoints.
         // scalars and the chapter list from two DISTINCT endpoints. When a `chapters` endpoint is declared,
         // fetch it as a SECOND request and replace the (inline) chapter list with the chapters parsed from
@@ -129,7 +130,7 @@ class GenericSourceEngine(
         // fails instead of returning a misleading chapter-less success.
         val chaptersEndpoint = config.endpoints["chapters"]
         if (base !is SourceEngineResult.Success || chaptersEndpoint == null) return@withFailureBoundary base
-        when (val chapters = chaptersPaginated(chaptersEndpoint, vars(itemUrl = manga.url))) {
+        when (val chapters = chaptersPaginated(chaptersEndpoint, vars(baseUrl = baseUrl, itemUrl = manga.url), baseUrl)) {
             is SourceEngineResult.Success -> SourceEngineResult.Success(base.value.copy(chapters = chapters.value))
             is SourceEngineResult.Failure -> chapters
         }
@@ -141,13 +142,13 @@ class GenericSourceEngine(
     ): SourceEngineResult<List<SourcePage>> = withFailureBoundary {
         val endpoint = config.endpoints["pages"]
             ?: return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("endpoint:pages"))
-        resolveEffectiveBaseUrl()
+        val baseUrl = resolveEffectiveBaseUrl()
         val pageHeaders = requestHeaders()
         // Reuse the already-read headers for the HTTP request too — pages() opens a chapter on the hot
         // path, and a second requestHeaders() would re-read persistent storage.
-        val result = runRequest(endpoint, vars(itemUrl = manga.url, chapterUrl = chapter.url), precomputedHeaders = pageHeaders, encryptedReader = true) { resp ->
+        val result = runRequest(endpoint, vars(baseUrl = baseUrl, itemUrl = manga.url, chapterUrl = chapter.url), precomputedHeaders = pageHeaders, encryptedReader = true) { resp ->
                 // Parse the (large) page body once and read both the page list and the response root off it.
-                val parsed = Extractor.parse(resp.body, effectiveBaseUrl, endpoint)
+                val parsed = Extractor.parse(resp.body, baseUrl, endpoint)
                 val scopes = parsed.listScopes()
                 // The response root scope + chosen-list dir let a page.image template reference a sibling of
                 // the page array (e.g. DilarV2's `{root:storage_key}`) and the `{root:__dir}` token bound to
@@ -157,13 +158,13 @@ class GenericSourceEngine(
                 // If the source exposes a per-page order field, sort numerically by it (generic, reusable):
                 // some APIs return page images out of array order (mirrors legacy `images.sortedBy { order }`).
                 val ordered = if (config.fields["page.order"] != null) {
-                    scopes.sortedBy { text(it, "page.order").toDoubleOrNull() ?: 0.0 }
+                    scopes.sortedBy { text(it, "page.order", baseUrl).toDoubleOrNull() ?: 0.0 }
                 } else {
                     scopes
                 }
                 val htmlImages = Extractor.isHtml(endpoint)
                 ordered.mapNotNull { scope ->
-                    pageDestination(scope, rootScope, chosenDir, htmlImages)?.let { destination ->
+                    pageDestination(scope, rootScope, chosenDir, htmlImages, baseUrl)?.let { destination ->
                         SourcePage(url = destination.url, headers = headerPolicy.headersFor(destination, pageHeaders))
                     }
                 }
@@ -183,23 +184,23 @@ class GenericSourceEngine(
         page: Int,
         query: String,
         selections: SourceFilterSelections = SourceFilterSelections(),
-        map: (ItemScope, String) -> T,
+        map: (ItemScope, String, String) -> T,
     ): SourceEngineResult<List<T>> {
         val endpoint = config.endpoints[verb]
             ?: return SourceEngineResult.Failure(SourceEngineError.Required("endpoint:$verb"))
         if (endpoint.singlePage && page != config.pagination.start) return SourceEngineResult.Success(emptyList())
-        resolveEffectiveBaseUrl()
+        val baseUrl = resolveEffectiveBaseUrl()
         // Declarative filter → request mapping (CONFIG_DRIVEN_FILTERS_PLAN.md §3). Defaults apply
         // even to an empty selection; a source with no declared filters composes to EMPTY.
         val composed = when (val c = FilterRequestComposer.compose(config.filters, verb, selections)) {
             is SourceEngineResult.Success -> c.value
             is SourceEngineResult.Failure -> return c
         }
-        return runRequest(endpoint, vars(page = page, query = query) + composed.templateVars, composed) { resp ->
-            Extractor.listScopes(resp.body, effectiveBaseUrl, endpoint)
+        return runRequest(endpoint, vars(baseUrl = baseUrl, page = page, query = query) + composed.templateVars, composed) { resp ->
+            Extractor.listScopes(resp.body, baseUrl, endpoint)
                 .filter { passesFilters(it, endpoint.listFilters) }
                 .filterNot { isBlacklistedByGenre(it, verb) }
-                .map { map(it, verb) }
+                .map { map(it, verb, baseUrl) }
         }
     }
 
@@ -419,15 +420,15 @@ class GenericSourceEngine(
         if (config.fields.containsKey("$verb.$base")) "$verb.$base" else base
 
     /** A home/search row, including the recent-chapter chips (preserves the rich Home data). */
-    private fun homeFeedItemFrom(scope: ItemScope, verb: String): SourceListItem = SourceListItem(
+    private fun homeFeedItemFrom(scope: ItemScope, verb: String, baseUrl: String): SourceListItem = SourceListItem(
         api = config.api,
         language = config.language,
-        title = text(scope, verbKey(verb, "item.title")),
-        url = link(scope, verbKey(verb, "item.url")),
-        coverUrl = image(scope, verbKey(verb, "item.cover")).orEmpty(),
-        rating = ratingInt(text(scope, verbKey(verb, "item.rating"))),
+        title = text(scope, verbKey(verb, "item.title"), baseUrl),
+        url = link(scope, verbKey(verb, "item.url"), baseUrl),
+        coverUrl = image(scope, verbKey(verb, "item.cover"), baseUrl).orEmpty(),
+        rating = ratingInt(text(scope, verbKey(verb, "item.rating"), baseUrl)),
         genres = textList(scope, verbKey(verb, "item.genres")),
-        recentChapters = recentChaptersFrom(scope, verb),
+        recentChapters = recentChaptersFrom(scope, verb, baseUrl),
     )
 
     private val lockedValues = setOf("true", "1", "yes")
@@ -438,57 +439,57 @@ class GenericSourceEngine(
      * without the field never filter. Locked chapters return empty images, so hiding them avoids a
      * dead-end blank reader.
      */
-    private fun isLockedChapter(scope: ItemScope, rootScope: ItemScope? = null): Boolean {
+    private fun isLockedChapter(scope: ItemScope, baseUrl: String, rootScope: ItemScope? = null): Boolean {
         if (config.fields["chapter.locked"] == null) return false
-        return text(scope, "chapter.locked", rootScope).trim().lowercase() in lockedValues
+        return text(scope, "chapter.locked", baseUrl, rootScope).trim().lowercase() in lockedValues
     }
 
     /** Per-item recent-chapter chips: each sub-scope under `item.recentChapters` mapped via chapter.* fields. */
-    private fun recentChaptersFrom(scope: ItemScope, verb: String): List<SourceChapterRef> {
+    private fun recentChaptersFrom(scope: ItemScope, verb: String, baseUrl: String): List<SourceChapterRef> {
         val spec = config.fields[verbKey(verb, "item.recentChapters")] ?: return emptyList()
-        val chapters = scope.children(spec).filterNot { isLockedChapter(it, scope) }
+        val chapters = scope.children(spec).filterNot { isLockedChapter(it, baseUrl, scope) }
         val ordered = if ("chapter.order" in config.fields) {
             // Resolve every required key eagerly: sorting a singleton may never invoke a selector.
-            chapters.map { it to chapterOrder(it, scope) }.sortedByDescending { it.second }.map { it.first }
+            chapters.map { it to chapterOrder(it, scope, baseUrl) }.sortedByDescending { it.second }.map { it.first }
         } else {
             chapters
         }
         return ordered.map { ch ->
             SourceChapterRef(
-                number = text(ch, "chapter.number", scope),
-                url = link(ch, "chapter.url", scope),
+                number = text(ch, "chapter.number", baseUrl, scope),
+                url = link(ch, "chapter.url", baseUrl, scope),
             )
         }.filter { isNavigable(it.url) }
     }
 
     /** A featured-carousel row (cover + title only); honors `featured.item.*` overrides via [verbKey]. */
-    private fun featuredFrom(scope: ItemScope, verb: String): SourceFeaturedItem = SourceFeaturedItem(
+    private fun featuredFrom(scope: ItemScope, verb: String, baseUrl: String): SourceFeaturedItem = SourceFeaturedItem(
         api = config.api,
         language = config.language,
-        title = text(scope, verbKey(verb, "item.title")),
-        url = link(scope, verbKey(verb, "item.url")),
-        coverUrl = image(scope, verbKey(verb, "item.cover")).orEmpty(),
+        title = text(scope, verbKey(verb, "item.title"), baseUrl),
+        url = link(scope, verbKey(verb, "item.url"), baseUrl),
+        coverUrl = image(scope, verbKey(verb, "item.cover"), baseUrl).orEmpty(),
     )
 
-    private fun detailsFrom(manga: SourceMangaRef, endpoint: EndpointSpec, body: String): SourceDetails {
-        val parsed = Extractor.parse(body, effectiveBaseUrl, endpoint)
+    private fun detailsFrom(manga: SourceMangaRef, endpoint: EndpointSpec, body: String, baseUrl: String): SourceDetails {
+        val parsed = Extractor.parse(body, baseUrl, endpoint)
         val root = parsed.rootScope()
         val chapterLocator = config.fields["detail.chapters"]
         val chapters = if (chapterLocator != null) {
-            chapterCollectionFrom(parsed.subScopes(chapterLocator), root).orderedChapters()
+            chapterCollectionFrom(parsed.subScopes(chapterLocator), root, baseUrl).orderedChapters()
         } else {
             emptyList()
         }
         return SourceDetails(
             api = config.api,
             language = config.language,
-            title = text(root, "detail.title").ifEmpty { manga.title },
+            title = text(root, "detail.title", baseUrl).ifEmpty { manga.title },
             url = manga.url,
-            coverUrl = image(root, "detail.cover") ?: manga.coverUrl,
-            description = text(root, "detail.description"),
-            author = text(root, "detail.author"),
-            rating = text(root, "detail.rating"),
-            status = text(root, "detail.status"),
+            coverUrl = image(root, "detail.cover", baseUrl) ?: manga.coverUrl,
+            description = text(root, "detail.description", baseUrl),
+            author = text(root, "detail.author", baseUrl),
+            rating = text(root, "detail.rating", baseUrl),
+            status = text(root, "detail.status", baseUrl),
             genres = textList(root, "detail.genres"),
             chapters = chapters,
         )
@@ -499,15 +500,15 @@ class GenericSourceEngine(
      * pattern). The list is located via the chapters endpoint's own `root`/`listSelector`; each element
      * is mapped through the same `chapter.*` fields + locked-filter as the inline path.
      */
-    private fun chaptersFrom(parsed: Extractor.ParsedBody): List<ExtractedChapter> {
-        return chapterCollectionFrom(parsed.listScopes(), parsed.rootScope())
+    private fun chaptersFrom(parsed: Extractor.ParsedBody, baseUrl: String): List<ExtractedChapter> {
+        return chapterCollectionFrom(parsed.listScopes(), parsed.rootScope(), baseUrl)
     }
 
     /** Optional grouped releases: keep every child identity and its own containing group's context. */
-    private fun chapterCollectionFrom(scopes: List<ItemScope>, outer: ItemScope): List<ExtractedChapter> {
+    private fun chapterCollectionFrom(scopes: List<ItemScope>, outer: ItemScope, baseUrl: String): List<ExtractedChapter> {
         fun extract(children: List<ItemScope>, root: ItemScope): List<ExtractedChapter> =
-            children.filterNot { isLockedChapter(it, root) }
-                .map { chapterFrom(it, root) }
+            children.filterNot { isLockedChapter(it, baseUrl, root) }
+                .map { chapterFrom(it, root, baseUrl) }
                 .filter { isNavigable(it.chapter.url) }
         val entries = config.fields["chapter.entries"] ?: return extract(scopes, outer)
         return scopes.flatMap { group -> extract(group.children(entries), group) }
@@ -529,10 +530,16 @@ class GenericSourceEngine(
      * fetch (the original separated-details behavior). A failure on any required page fails the whole
      * details call rather than returning the chapters gathered so far as a complete result.
      */
-    private suspend fun chaptersPaginated(endpoint: EndpointSpec, baseVars: Map<String, String>): SourceEngineResult<List<SourceChapter>> {
+    private suspend fun chaptersPaginated(
+        endpoint: EndpointSpec,
+        baseVars: Map<String, String>,
+        baseUrl: String,
+    ): SourceEngineResult<List<SourceChapter>> {
         if (endpoint.pageParam == "chapterId") return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         if (endpoint.pageParam.isEmpty()) {
-            return runRequest(endpoint, baseVars) { resp -> chaptersFrom(Extractor.parse(resp.body, effectiveBaseUrl, endpoint)).orderedChapters() }
+            return runRequest(endpoint, baseVars) { resp ->
+                chaptersFrom(Extractor.parse(resp.body, baseUrl, endpoint), baseUrl).orderedChapters()
+            }
         }
         val all = mutableListOf<ExtractedChapter>()
         var page = 1
@@ -542,9 +549,9 @@ class GenericSourceEngine(
             val pageVars = baseVars + (endpoint.pageParam to page.toString())
             val res = runRequest(endpoint, pageVars) { resp ->
                 // Parse each chapters page once; the chapter list and the pagination locator both read it.
-                val parsed = Extractor.parse(resp.body, effectiveBaseUrl, endpoint)
+                val parsed = Extractor.parse(resp.body, baseUrl, endpoint)
                 val groups = parsed.listScopes()
-                val chapters = chapterCollectionFrom(groups, parsed.rootScope())
+                val chapters = chapterCollectionFrom(groups, parsed.rootScope(), baseUrl)
                 // A nonempty grouped page may contain only empty/locked release collections.
                 // That does not terminate an explicitly continuing feed. Keep the existing true
                 // empty-page sentinel, and the unchanged mapped-empty behavior for flat sources.
@@ -593,33 +600,33 @@ class GenericSourceEngine(
     private class InvalidChapterOrderException : Exception()
 
     /** Optional numeric newest-first order. Missing/malformed values must not silently become zero. */
-    private fun chapterOrder(scope: ItemScope, rootScope: ItemScope): Double? {
+    private fun chapterOrder(scope: ItemScope, rootScope: ItemScope, baseUrl: String): Double? {
         if ("chapter.order" !in config.fields) return null
-        return text(scope, "chapter.order", rootScope).toDoubleOrNull()?.takeIf { it.isFinite() }
+        return text(scope, "chapter.order", baseUrl, rootScope).toDoubleOrNull()?.takeIf { it.isFinite() }
             ?: throw InvalidChapterOrderException()
     }
 
     private fun List<ExtractedChapter>.orderedChapters(): List<SourceChapter> =
         (if ("chapter.order" in config.fields) sortedByDescending { it.order } else this).map { it.chapter }
 
-    private fun chapterFrom(scope: ItemScope, rootScope: ItemScope): ExtractedChapter = ExtractedChapter(
+    private fun chapterFrom(scope: ItemScope, rootScope: ItemScope, baseUrl: String): ExtractedChapter = ExtractedChapter(
         chapter = SourceChapter(
-            number = text(scope, "chapter.number", rootScope),
-            name = text(scope, "chapter.name", rootScope),
-            url = link(scope, "chapter.url", rootScope),
+            number = text(scope, "chapter.number", baseUrl, rootScope),
+            name = text(scope, "chapter.name", baseUrl, rootScope),
+            url = link(scope, "chapter.url", baseUrl, rootScope),
             date = config.fields["chapter.date"]?.let { spec ->
                 scope.field(spec)?.let { DateStrategies.parse(Transforms.apply(it, spec.transform), spec.dateStrategy) }
             },
         ),
-        order = chapterOrder(scope, rootScope),
+        order = chapterOrder(scope, rootScope, baseUrl),
     )
 
     // --- field helpers ----------------------------------------------------------------------------
 
     /** Extract + transform a scalar text field; "" if absent. */
-    private fun text(scope: ItemScope, key: String, rootScope: ItemScope? = null): String {
+    private fun text(scope: ItemScope, key: String, baseUrl: String, rootScope: ItemScope? = null): String {
         val spec = config.fields[key] ?: return ""
-        return resolveField(scope, key, spec, rootScope)
+        return resolveField(scope, key, spec, baseUrl, rootScope)
     }
 
     /**
@@ -638,6 +645,7 @@ class GenericSourceEngine(
         scope: ItemScope,
         key: String,
         spec: FieldSpec,
+        baseUrl: String,
         rootScope: ItemScope? = null,
         chosenDir: String = "",
         strict: Boolean = false,
@@ -645,7 +653,7 @@ class GenericSourceEngine(
         val primary = scope.field(spec)?.takeIf { it.isNotEmpty() }
         val base = when {
             primary != null -> primary
-            spec.template.isNotEmpty() -> Templates.expand(spec.template, fieldVars(scope, key, spec, rootScope, chosenDir, strict))
+            spec.template.isNotEmpty() -> Templates.expand(spec.template, fieldVars(scope, key, spec, baseUrl, rootScope, chosenDir, strict))
             else -> ""
         }
         return Transforms.apply(base, spec.transform)
@@ -655,11 +663,12 @@ class GenericSourceEngine(
         scope: ItemScope,
         key: String,
         spec: FieldSpec,
+        baseUrl: String,
         rootScope: ItemScope? = null,
         chosenDir: String = "",
         strict: Boolean = false,
     ): Map<String, String> = buildMap {
-        put("baseUrl", effectiveBaseUrl.trimEnd('/'))
+        put("baseUrl", baseUrl.trimEnd('/'))
         put("imageBase", config.imageBase.trimEnd('/'))
         // A var expr is "locator" or "locator|fn1|fn2": resolve the locator from the scope, then apply
         // the named (argless) transforms. This lets a template var be normalized — e.g. "number|format-number"
@@ -726,16 +735,16 @@ class GenericSourceEngine(
     }
 
     /** A link field, absolutised against the live base URL. Resolves strict (a broken URL must fail-close). */
-    private fun link(scope: ItemScope, key: String, rootScope: ItemScope? = null): String {
+    private fun link(scope: ItemScope, key: String, baseUrl: String, rootScope: ItemScope? = null): String {
         val spec = config.fields[key] ?: return ""
-        return absolutize(resolveField(scope, key, spec, rootScope, strict = true), effectiveBaseUrl)
+        return absolutize(resolveField(scope, key, spec, baseUrl, rootScope, strict = true), baseUrl)
     }
 
     /** An image field, absolutised against [SourceConfig.imageBase] (falling back to the live base); null if absent. */
-    private fun image(scope: ItemScope, key: String, rootScope: ItemScope? = null, chosenDir: String = ""): String? {
+    private fun image(scope: ItemScope, key: String, baseUrl: String, rootScope: ItemScope? = null, chosenDir: String = ""): String? {
         val spec = config.fields[key] ?: return null
-        val value = resolveField(scope, key, spec, rootScope, chosenDir, strict = true).takeIf { it.isNotEmpty() } ?: return null
-        return absolutize(value, config.imageBase.ifEmpty { effectiveBaseUrl })
+        val value = resolveField(scope, key, spec, baseUrl, rootScope, chosenDir, strict = true).takeIf { it.isNotEmpty() } ?: return null
+        return absolutize(value, config.imageBase.ifEmpty { baseUrl })
     }
 
     /** Only extracted HTML path spaces are accommodated; URI and credential guards remain strict. */
@@ -744,9 +753,10 @@ class GenericSourceEngine(
         rootScope: ItemScope,
         chosenDir: String,
         htmlImages: Boolean,
+        baseUrl: String,
     ): HttpDestination? {
         val spec = config.fields["page.image"] ?: return null
-        val extracted = resolveField(scope, "page.image", spec, rootScope, chosenDir, strict = true)
+        val extracted = resolveField(scope, "page.image", spec, baseUrl, rootScope, chosenDir, strict = true)
         val value = if (htmlImages && spec.template.isEmpty()) {
             HttpDestination.encodeExtractedImagePathSpaces(extracted)
         } else extracted
@@ -754,7 +764,7 @@ class GenericSourceEngine(
         val url = if (value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)) {
             value
         } else {
-            absolutize(value, config.imageBase.ifEmpty { effectiveBaseUrl })
+            absolutize(value, config.imageBase.ifEmpty { baseUrl })
         }
         return HttpDestination.parse(url)
     }
@@ -771,12 +781,13 @@ class GenericSourceEngine(
     }
 
     private fun vars(
+        baseUrl: String,
         page: Int = config.pagination.start,
         query: String = "",
         itemUrl: String = "",
         chapterUrl: String = "",
     ): Map<String, String> = mapOf(
-        "baseUrl" to effectiveBaseUrl.trimEnd('/'),
+        "baseUrl" to baseUrl.trimEnd('/'),
         "imageBase" to config.imageBase.trimEnd('/'),
         "page" to page.toString(),
         // Zero-based page index for APIs that count pages from 0 (e.g. Tapas: API page = UI page - 1).

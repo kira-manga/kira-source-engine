@@ -29,6 +29,9 @@ FLAGS = ["--no-daemon", "--no-parallel", "--max-workers=1", "--no-build-cache", 
          "--console=plain", "--info", "-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8",
          "-Pkotlin.compiler.execution.strategy=in-process", "-Pandroid.builder.sdkDownload=false",
          "-Porg.gradle.java.installations.auto-download=false"]
+DARWINKIT_ENV_KEYS = ("XTOOL_WORK", "KOTLIN_VERSION", "XTOOL_KONAN_TARGETS", "XTOOL_KONAN_TARGET",
+                      "IPHONEOS_SDKROOT", "IPHONESIMULATOR_SDKROOT", "APPLE_TOOLCHAIN",
+                      "DARWINKIT_KMP_INIT_SCRIPT", "LLVM_HOME")
 
 
 def selection(value):
@@ -48,8 +51,8 @@ def runtime(env):
                    and context["GITHUB_RUN_ATTEMPT"] == "1" and re.fullmatch(r"[1-9][0-9]{0,18}", context["GITHUB_RUN_ID"])
                    and int(context["GITHUB_RUN_ID"]) != PRODUCER_RUN,
                    "Unselected control invocation")
-    policy.require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_OS") == "macOS" and env.get("RUNNER_ARCH") == "ARM64"
-                   and platform.system() == "Darwin" and platform.machine() == "arm64", "Actual hosted Darwin ARM64 required")
+    policy.require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_OS") == "Linux" and env.get("RUNNER_ARCH") == "X64"
+                   and platform.system() == "Linux" and platform.machine() == "x86_64", "Actual hosted Linux X64 required")
     workspace, temp = Path(env["GITHUB_WORKSPACE"]), Path(env["RUNNER_TEMP"])
     policy.require(workspace.is_absolute() and temp.is_absolute() and workspace.resolve(strict=True) == workspace
                    and temp.resolve(strict=True) == temp and not temp.is_relative_to(workspace)
@@ -68,8 +71,7 @@ def prepare(job, request, env):
     policy.check_environment(env)
     selected = selection(request)
     policy.source_snapshot(job.control, job.context["GITHUB_WORKFLOW_SHA"], fresh=True)
-    for path in (job.root, job.producer, job.producer.with_name("tooling"),
-                 job.root.parent / "kira-libffi-source", job.root.parent / "kira-libffi-provenance.json"):
+    for path in (job.root, job.producer, job.producer.with_name("tooling")):
         policy.require(not path.exists() and not path.is_symlink(), "Fresh owned locations required")
     job.root.mkdir(mode=0o700)
     write_json(job.root / "owner.json", job.owner())
@@ -102,7 +104,7 @@ def metadata(job, selected, *, fresh=True):
 
 def acquire(job, selected, token):
     archive = common.downloaded(job, "artifact", policy.ARCHIVE, policy.MAX_BYTES)
-    asset = common.private_file(job.root / policy.GH_DARWIN_ASSET)
+    asset = common.private_file(job.root / policy.GH_ASSET)
     proof = job.root / "attestation.json"
     print("Acquiring official attestation bundle.", flush=True)
     common.write_private(proof, receipts.acquire_attestation_bundle(selected, token=token))
@@ -115,36 +117,31 @@ def acquire(job, selected, token):
         common.write_private(job.root / "diagnostics" / name, data)
 
 
-def bootstrap(job):
-    # Control and producer checkouts stay distinct; the unchanged helper gets the
-    # actual producer path explicitly. Never spoof GITHUB_SHA or call ci-start.
-    scripts = {name: policy.read_small(job.control / name) for name in policy.BOOTSTRAP_FILES}
-    policy.require(all(policy.digest(scripts[name]) == digest for name, digest in policy.BOOTSTRAP_FILES.items()),
-                   "Bootstrap review drift")
-    path = job.control / "scripts/release/prepare-libffi-source.py"
-    helper = types.ModuleType("kira_owned_file_bootstrap")
-    helper.__file__ = str(path)
-    exec(compile(scripts["scripts/release/prepare-libffi-source.py"], str(path), "exec"), helper.__dict__)
-    return helper
+def darwinkit_gradle_args(env):
+    if not env:
+        return []
+    init_script = env.get("DARWINKIT_KMP_INIT_SCRIPT")
+    xtool_work = env.get("XTOOL_WORK")
+    if not init_script and not xtool_work:
+        return []
+    policy.require(bool(init_script) and bool(xtool_work), "Incomplete DarwinKit Gradle arguments")
+    return ["--init-script", init_script, "-Pkotlin.native.home=" + str(Path(xtool_work) / "kn")]
 
 
 def profile(job, env):
-    policy.check_environment({key: value for key, value in env.items() if key != "GRADLE_OPTS"})
-    helper = bootstrap(job)
-    owned = helper.owned_root(env)
-    home = owned / "compiler/kotlin-native-prebuilt-macos-aarch64-2.2.21"
-    policy.require(env.get("GRADLE_USER_HOME") == str(job.root / "gradle")
-                   and env.get("GRADLE_OPTS") == helper.NATIVE_HOME + str(home) + " " + helper.CACHE_OFF
-                   and env.get("KONAN_DATA_DIR") == str(owned / "data"), "Exact owned verified native profile required")
-    helper.verify(env, job.producer)
+    policy.check_environment(env)
+    policy.require(env.get("GRADLE_USER_HOME") == str(job.root / "gradle"), "Exact owned Gradle home required")
+    return policy.validate_darwinkit_overlay(job.producer, env, job.root.parent)
 
 
 def child_environment(job, env):
     # No ambient GitHub/Actions/package credential, JVM option, init script or
     # project-property discovery in any Gradle/Java/stop subprocess.
-    result = {key: env[key] for key in ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DEVELOPER_DIR",
-                                      "GRADLE_OPTS", "KONAN_DATA_DIR") if key in env}
-    result.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=str(job.root / "home"), TMPDIR=str(job.root / "tmp"),
+    result = {key: env[key] for key in ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", *DARWINKIT_ENV_KEYS) if key in env}
+    path = "/usr/bin:/bin:/usr/sbin:/sbin"
+    if env.get("APPLE_TOOLCHAIN"):
+        path = env["APPLE_TOOLCHAIN"] + "/bin:" + path
+    result.update(PATH=path, HOME=str(job.root / "home"), TMPDIR=str(job.root / "tmp"),
                   GRADLE_USER_HOME=str(job.root / "gradle"), LANG="C", LC_ALL="C")
     return result
 
@@ -169,17 +166,18 @@ def toolchain(job, selected, env):
         if match and match[1] in keys:
             policy.require(match[1] not in actual, "Duplicate actual runtime property")
             actual[match[1]] = match[2]
-    policy.require(actual == {key: tools[key] for key in keys} and actual["os.name"] == "Mac OS X"
-                   and actual["os.arch"] == "aarch64" and actual["java.runtime.version"].startswith("21."),
+    policy.require(actual == {key: tools[key] for key in keys} and actual["os.name"] == "Linux"
+                   and actual["os.arch"] == "amd64" and actual["java.runtime.version"].startswith("21."),
                    "Actual runtime differs from the sealed producer")
     return actual
 
 
-def promotion_command(job, selected, bundle):
+def promotion_command(job, selected, bundle, env=None):
     producers = policy.text_lines(bundle["producers.txt"])
     policy.require(producers == sorted(set(producers)) and all(re.fullmatch(policy.TASK, task) for task in producers),
                    "Exact sealed exclusions required")
-    return [str(job.producer / "gradlew"), "--offline", *FLAGS, "-PkiraPublicationMode=promote",
+    return [str(job.producer / "gradlew"), "--offline", *FLAGS, *darwinkit_gradle_args(env),
+            "-PkiraPublicationMode=promote",
             "-PkiraPublicationSealSha256=" + selected["seal_sha256"],
             *[part for task in producers for part in ("-x", task)], ":promoteKiraPublicationBytes"]
 
@@ -243,7 +241,7 @@ def warmup(job, selected, env):
     policy.source_snapshot(scratch, selected["source_sha"], fresh=True)
     profile(job, env)
     write_json(job.root / "diagnostics/runtime.json", toolchain(job, selected, env))
-    run_gradle(job, env, [str(scratch / "gradlew"), *FLAGS, "help"], scratch, "tooling")
+    run_gradle(job, env, [str(scratch / "gradlew"), *FLAGS, *darwinkit_gradle_args(env), "help"], scratch, "tooling")
     policy.source_snapshot(scratch, selected["source_sha"], fresh=False)
     shutil.rmtree(scratch)  # Reserved absent by prepare; never copy project histories to producer.
     write_json(job.root / "diagnostics/tooling-complete.json", {"task": "help", "scratch_absent": True})
@@ -303,7 +301,7 @@ def promote(job, selected, env):
     toolchain(job, selected, env)
     profile(job, env)
     bundle = common.stage_raw(job, {"producer": selected}, job.root / policy.ARCHIVE)
-    run_gradle(job, env, promotion_command(job, selected, bundle), job.producer, "promotion")
+    run_gradle(job, env, promotion_command(job, selected, bundle, env), job.producer, "promotion")
     profile(job, env)
     after = policy.source_snapshot(job.producer, selected["source_sha"], fresh=False)
     policy.require(after == policy.json_data(policy.read_small(job.root / "diagnostics/source-before.json")),
@@ -332,19 +330,6 @@ def finalize(job, env):
     policy.require(not (job.root / "diagnostics").is_symlink(), "Redirected diagnostics")
     (job.root / "diagnostics").mkdir(mode=0o700, exist_ok=True)
     stop_owned(job, env, "final")
-    if (job.root / "bootstrap-started.json").exists():
-        helper = bootstrap(job)
-        helper.cleanup(env)
-        receipt = job.root.parent / helper.PROVENANCE
-        if receipt.exists():
-            data = policy.read_small(common.private_file(receipt))
-            value = policy.json_data(data)
-            policy.require(value["owner"] == helper.owner(helper.owned_root(env), env) and value["cleanup"] == "complete",
-                           "Unowned bootstrap provenance")
-            common.write_private(job.root / "diagnostics/libffi-provenance.json", data)
-            receipt.unlink()
-    owned = job.root.parent / "kira-libffi-source"
-    policy.require(not owned.exists() and not owned.is_symlink(), "Bootstrap remains")
     write_json(job.root / "diagnostics/cleanup-ready.json", {"owned_gradle_stop": "complete", "bootstrap_absent": True})
 
 
@@ -395,8 +380,7 @@ def main(argv=None):
                 toolchain(job, selected, env)
             elif args[0] == "bootstrap":
                 metadata(job, selected)
-                write_json(job.root / "bootstrap-started.json", {"source_sha": selected["source_sha"]})
-                bootstrap(job).prepare(env, job.producer)
+                profile(job, env)
             else:
                 {"warmup": warmup, "promote": promote}[args[0]](job, selected, env)
         print("Owned-file phase completed; no remote package writes or release authority.")

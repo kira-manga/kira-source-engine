@@ -215,9 +215,9 @@ if (byteMode == null) {
     val configurationCacheRequested = gradle.startParameter.isConfigurationCacheRequested
     requireBytes(!configurationCacheRequested, "CACHE", "The invocation-local gate does not support configuration cache.")
     if (remoteMode) {
-        requireBytes(System.getProperty("os.name") == "Mac OS X" && System.getProperty("os.arch") == "aarch64" &&
-            System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUNNER_OS") == "macOS" && System.getenv("RUNNER_ARCH") == "ARM64",
-            "REMOTE_HOST", "Held remote byte work requires the actual hosted Darwin/ARM64 producer-compatible host.")
+        requireBytes(System.getProperty("os.name") == "Linux" && System.getProperty("os.arch") == "amd64" &&
+            System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUNNER_OS") == "Linux" && System.getenv("RUNNER_ARCH") == "X64",
+            "REMOTE_HOST", "Held remote byte work requires the actual hosted Linux/X64 producer-compatible host.")
         requireBytes(!gradle.startParameter.isRefreshDependencies && !gradle.startParameter.isContinueOnFailure && !gradle.startParameter.isBuildCacheEnabled &&
             gradle.startParameter.logLevel !in setOf(LogLevel.DEBUG, LogLevel.INFO),
             "REMOTE_FLAGS", "No dependency refresh, continue, build cache or verbose credential-bearing native transport logging.")
@@ -360,7 +360,7 @@ if (byteMode == null) {
             val pomRewriteKey = "kotlin.mpp.keepMppDependenciesIntactInPoms"
             val kotlin = rootProject.subprojects.associateWith { project ->
                 val plugin = project.plugins.findPlugin("org.jetbrains.kotlin.multiplatform") as? KotlinBasePlugin
-                requireBytes(plugin?.pluginVersion == "2.2.21", "TOOLCHAIN", "Every publication requires the applied KGP2.2.21 plugin.")
+                requireBytes(plugin?.pluginVersion == "2.4.21", "TOOLCHAIN", "Every publication requires the applied KGP2.4.21 plugin.")
                 requireBytes(!project.extensions.extraProperties.has(pomRewriteKey) && !project.providers.gradleProperty(pomRewriteKey).isPresent &&
                     project.findProperty(pomRewriteKey) == null,
                     "MODEL", "POM rewrite customization is outside the supported default-selector cohort.")
@@ -475,12 +475,12 @@ if (byteMode == null) {
 
         fun semanticLines(native: Map<KiraPublication, KiraNativeModel>): List<String> {
             // All callers first complete nativeModel(); record only its fixed supported policy.
-            val lines = mutableListOf("pom-rewrite-policy\tKGP2.2.21\tdefault-no-opt-out-key")
+            val lines = mutableListOf("pom-rewrite-policy\tKGP2.4.21\tdefault-no-opt-out-key")
             native.forEach { (model, value) ->
                 fun row(kind: String, vararg fields: String) {
                     lines += (listOf(kind, model.project.path, model.publication.name) + fields).joinToString("\t") { field(it) }
                 }
-                row("component", value.componentName, "KGP2.2.21", value.target?.let {
+                row("component", value.componentName, "KGP2.4.21", value.target?.let {
                     JsonOutput.toJson(listOf(it.name, it.platform, it.attributes))
                 } ?: "logical-root")
                 value.variants.forEach { variant ->

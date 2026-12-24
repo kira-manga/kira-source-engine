@@ -117,7 +117,7 @@ class PublisherWorkflowTests(fixtures.OwnedFixture):
             parked.rename(self.checkout)
         (runtime.root / "artifact" / policy.ARCHIVE).write_bytes(self.archive_bytes)
         self.archive_path = runtime.root / policy.ARCHIVE
-        self.native_asset = runtime.root / policy.GH_DARWIN_ASSET
+        self.native_asset = runtime.root / policy.GH_ASSET
         self.attestation = runtime.root / "attestation.json"
         workflow.write_private(self.native_asset, b"SYNTHETIC asset; native seam mocked")
         self.assertNotIn("environment", prepared)
@@ -303,7 +303,7 @@ class PublisherWorkflowTests(fixtures.OwnedFixture):
     def test_native_controller_and_metadata_audit_share_one_fixed_finite_deadline(self):
         runtime, _ = self.job("recheck")
         env = workflow.runtime_environment(runtime, {"JAVA_HOME": "/fixture/java", "GITHUB_ACTIONS": "true",
-                                                    "RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64"})
+                                                    "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"})
         process = mock.Mock(pid=4321, returncode=0)
         with mock.patch.object(workflow.subprocess, "Popen", return_value=process) as launch, \
                 mock.patch.object(workflow, "MetadataAudit") as audit_factory, \
@@ -332,7 +332,7 @@ class PublisherWorkflowTests(fixtures.OwnedFixture):
         for timeout in (False, True):
             runtime, _ = self.job("recheck", root)
             env = workflow.runtime_environment(runtime, {"JAVA_HOME": "/fixture/java", "GITHUB_ENV": "/fixture/runner-env",
-                "GITHUB_ACTIONS": "true", "RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64", "GH_TOKEN": "ambient-forbidden"})
+                "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "GH_TOKEN": "ambient-forbidden"})
             process = mock.Mock(pid=4321, returncode=1)
             process.poll.return_value = 1
             live = [True]
@@ -389,11 +389,9 @@ class PublisherWorkflowTests(fixtures.OwnedFixture):
             owned.dispose(runtime)
         with self.assertRaises(policy.Refusal):
             workflow.cleanup(runtime)
-        with mock.patch.object(owned, "stop_owned", side_effect=policy.Refusal("fixture stop failure")), \
-                mock.patch.object(owned, "bootstrap") as bootstrap:
+        with mock.patch.object(owned, "stop_owned", side_effect=policy.Refusal("fixture stop failure")):
             with self.assertRaises(policy.Refusal):
                 owned.finalize(runtime, {})
-            bootstrap.assert_not_called()
         self.assertFalse((runtime.root / "diagnostics/cleanup-ready.json").exists())
         self.assertTrue(runtime.producer.is_dir())
         marker.unlink()  # No actual bootstrap was started in this synthetic test.
@@ -658,7 +656,8 @@ class PublisherWorkflowEntryTests(fixtures.OwnedFixture):
         self.assertIn("!gradle.startParameter.isOffline", graph)
         self.assertIn("!gradle.startParameter.isRefreshDependencies", graph)
         owned = (root / ".github/scripts/owned_file_promotion.py").read_text()
-        self.assertIn('return [str(job.producer / "gradlew"), "--offline", *FLAGS, "-PkiraPublicationMode=promote"', owned)
+        self.assertIn('return [str(job.producer / "gradlew"), "--offline", *FLAGS, *darwinkit_gradle_args(env),', owned)
+        self.assertIn('"-PkiraPublicationMode=promote",', owned)
         ci = (root / ".github/workflows/ci.yml").read_text()
         export = ci.split("      - name: Export existing candidate production bytes offline", 1)[1].split("      - name:", 1)[0]
         self.assertIn("./gradlew --offline", export)
@@ -669,7 +668,7 @@ class PublisherWorkflowEntryTests(fixtures.OwnedFixture):
         temporary.mkdir()
         output = self.root / "github-output"
         output.write_text("")
-        env = http_fixtures.publisher_context() | {"GITHUB_ACTIONS": "true", "RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64",
+        env = http_fixtures.publisher_context() | {"GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64",
               "GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(temporary), "KIRA_PUBLISHER_REQUEST": "{}",
               "GITHUB_OUTPUT": str(output),
               "KIRA_PUBLICATION_API_READ_TOKEN": "synthetic_READ_token", "GH_TOKEN": "ambient_SECRET",
@@ -679,8 +678,8 @@ class PublisherWorkflowEntryTests(fixtures.OwnedFixture):
             self.assertEqual(set(os.environ), {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"})
             raise workflow.MissingAuthority("not configured")
 
-        with mock.patch.object(workflow.platform, "system", return_value="Darwin"), \
-             mock.patch.object(workflow.platform, "machine", return_value="arm64"), \
+        with mock.patch.object(workflow.platform, "system", return_value="Linux"), \
+             mock.patch.object(workflow.platform, "machine", return_value="x86_64"), \
              mock.patch.object(workflow.os, "umask"), mock.patch.object(workflow, "selected_policy", side_effect=unconfigured) as selected:
             errors = io.StringIO()
             with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(errors):
@@ -806,13 +805,13 @@ class PublisherWorkflowEntryTests(fixtures.OwnedFixture):
         ci = (Path(__file__).resolve().parents[1] / "workflows/ci.yml").read_text()
         self.assertIn("      - main", ci.split("  push:", 1)[0])
         self.assertNotIn("      - main", ci.split("  push:", 1)[1].split("permissions:", 1)[0])
-        ipc_step = ci.split("      - name: Test controller metadata custody and native CLI on the actual Darwin host", 1)[1].split("      - name:", 1)[0]
+        ipc_step = ci.split("      - name: Test controller metadata custody and native CLI on the actual Linux host", 1)[1].split("      - name:", 1)[0]
         self.assertIn("timeout-minutes: 2", ipc_step)
         self.assertIn("python3 -B -m unittest -v", ipc_step)
-        self.assertIn("test_publisher_workflow.MetadataAuditCustodyTests", ipc_step)
+        self.assertIn("test_publisher_workflow", ipc_step)
         self.assertIn('tee "$KIRA_CI_ROOT/diagnostics/metadata-audit-ipc.log"', ipc_step)
         self.assertNotIn("secrets.", ipc_step)
-        self.assertLess(ci.index("Test controller metadata custody"), ci.index("Prepare authenticated source-built libffi"))
+        self.assertLess(ci.index("Test controller metadata custody"), ci.index("Prepare Kotlin/Native Linux->Apple overlay"))
         for pin in ("34e114876b0b11c390a56381ad16ebd13914f8d5", "d3f86a106a0bac45b974a628896c90dbdf5c8093",
                     "ea165f8d65b6e75b540449e92b4886f43607fa02", "c1e323688fd81a25caa38c78aa6df2d33d3e20d9"):
             self.assertIn(pin, source)

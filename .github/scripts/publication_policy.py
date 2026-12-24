@@ -53,15 +53,14 @@ MAX_ENTRIES = 4096
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 TASK = r"(?::[A-Za-z0-9_.-]+)+"
 
-# The independently qualified Kotlin 2.2.21 source bootstrap, not an allowance
-# for arbitrary native.home/GRADLE_OPTS or a disputed prebuilt checksum waiver.
-BOOTSTRAP_FILES = {
-    "release/libffi-source.json": "701ab49c3a754e2091b14d52689746593e2186f7e7f9fa3d87b53927fd1a2a79",
-    "scripts/release/prepare-libffi-source.py": "644e5b089610ab56e1dd0cc7ec41e69c874f5fee07caa39789b75172ab597e12",
-    "scripts/release/libffi-cfi-startproc.patch": "327912eda89bf7820cc34f679cedc76894a4a01246cec6e0ab1382161287cbee",
-    "scripts/release/libffi-source-smoke.c": "e57e6afa455ec5fc1b82424182d6ace58ca6a78418c9b32400d428cefe533e1a",
-    "scripts/release/tests/libffi-source-test.py": "7c33c0d2fc46eb2230ab98404d07376521249d62c86921b6d518b19f1513b7d2",
-}
+# Linux->Apple DarwinKit overlay identity (no ambient GRADLE_OPTS/KONAN_DATA_DIR override).
+DARWINKIT_KOTLIN_VERSION = "2.4.21"
+DARWINKIT_TARGETS = "ios_arm64,ios_simulator_arm64"
+DARWINKIT_SCRIPTS = (
+    "scripts/darwinkit/stage-apple-sdk-ghcr.sh",
+    "scripts/darwinkit/prepare-kmp-linux.sh",
+    "scripts/darwinkit/cleanup-apple-inputs.sh",
+)
 
 # Official cli/cli v2.100.0 release API digest; no binary acquisition by this tool.
 # Source 45437bc7eeeb3359bbfddd1742f79de7652fd3e2 uses sigstore-go v1.3.0
@@ -192,11 +191,11 @@ def check_environment(env):
 
 
 def committed_bootstrap(root, env, source):
-    """Load only the pinned committed helper in an exact private producer runtime."""
+    """Verify the exact private Linux/X64 producer runtime and committed DarwinKit scripts."""
     require(env.get("GITHUB_REPOSITORY") == REPOSITORY and
-            env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_OS") == "macOS" and
-            env.get("RUNNER_ARCH") == "ARM64" and platform.system() == "Darwin" and
-            platform.machine() == "arm64", "Actual hosted Darwin ARM64 producer required")
+            env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_OS") == "Linux" and
+            env.get("RUNNER_ARCH") == "X64" and platform.system() == "Linux" and
+            platform.machine() == "x86_64", "Actual hosted Linux X64 producer required")
     run_id, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
     require(re.fullmatch(r"[1-9][0-9]*", run_id) and re.fullmatch(r"[1-9][0-9]*", attempt) and
             source["source_sha"] == env.get("GITHUB_SHA"), "Bootstrap run/source identity mismatch")
@@ -216,55 +215,63 @@ def committed_bootstrap(root, env, source):
              "source_sha": source["source_sha"], "root": str(runtime)}
     require(json_data(read_small(runtime / "owner.json")) == owner, "Producer owner marker mismatch")
     scripts = {}
-    for name, sha256 in BOOTSTRAP_FILES.items():
+    for name in DARWINKIT_SCRIPTS:
         data = read_small(Path(root) / name)
-        require(source["files"].get(name, {}).get("sha256") == sha256 and
-                digest(data) == sha256, "Committed bootstrap review drift")
-        scripts[name] = data
-    path = Path(root) / "scripts/release/prepare-libffi-source.py"
-    helper = types.ModuleType("kira_committed_libffi_bootstrap")
-    helper.__file__ = str(path)
-    # Execute the bytes just measured, never a timestamp-valid ambient .pyc.
-    exec(compile(scripts["scripts/release/prepare-libffi-source.py"], str(path), "exec"), helper.__dict__)
-    return helper
+        sha256 = digest(data)
+        require(source["files"].get(name, {}).get("sha256") == sha256, "Committed DarwinKit script drift")
+        scripts[name] = sha256
+    return temp, scripts
+
+
+def validate_darwinkit_overlay(root, env, temp):
+    """Verify the staged DarwinKit KMP overlay lives under RUNNER_TEMP, never the checkout."""
+    temp = Path(temp).resolve(strict=True)
+    checkout = Path(root).resolve(strict=True)
+    require(env.get("KOTLIN_VERSION") == DARWINKIT_KOTLIN_VERSION, "Exact DarwinKit Kotlin version required")
+    require(env.get("XTOOL_KONAN_TARGETS") == DARWINKIT_TARGETS, "Exact DarwinKit Konan targets required")
+    xtool_work = Path(env.get("XTOOL_WORK", ""))
+    init_script = Path(env.get("DARWINKIT_KMP_INIT_SCRIPT", ""))
+    apple_toolchain = Path(env.get("APPLE_TOOLCHAIN", ""))
+    ios_sdk = Path(env.get("IPHONEOS_SDKROOT", ""))
+    sim_sdk = Path(env.get("IPHONESIMULATOR_SDKROOT", ""))
+    for path in (xtool_work, init_script, apple_toolchain, ios_sdk, sim_sdk):
+        require(path.is_absolute(), "Absolute DarwinKit overlay path required")
+        resolved = path.resolve(strict=True)
+        require(resolved.is_relative_to(temp) and not resolved.is_relative_to(checkout),
+                "DarwinKit overlay must remain under RUNNER_TEMP outside checkout")
+    for directory in (xtool_work, apple_toolchain):
+        require(not any(p.is_symlink() for p in (directory, *directory.parents)) and directory.is_dir(),
+                "DarwinKit work/toolchain directory refused")
+    require(ios_sdk.resolve(strict=True).is_dir() and sim_sdk.resolve(strict=True).is_dir(),
+            "Staged Apple SDK directories required")
+    init_data = read_small(init_script)
+    konan_props = read_small(xtool_work / "kn/konan/konan.properties")
+    return {
+        "xtool_work": str(xtool_work),
+        "kotlin_version": DARWINKIT_KOTLIN_VERSION,
+        "targets": DARWINKIT_TARGETS,
+        "init_script_sha256": digest(init_data),
+        "konan_properties_sha256": digest(konan_props),
+    }
 
 
 def bootstrap_preflight(root, env):
-    """Strict, fresh admission before prepare; no native code or downloads here."""
+    """Strict, fresh admission before DarwinKit setup; no native code or downloads here."""
     source = ci_state(root, env, fresh=True)
-    helper = committed_bootstrap(root, env, source)
-    try:
-        helper.override_guard(Path(root), env)
-        owned = helper.owned_root(env)
-        require(not helper.present(owned) and not helper.present(owned.parent / helper.PROVENANCE),
-                "Prior bootstrap/provenance cannot be reused")
-    except helper.BootstrapError as error:
-        raise Refusal("Unprepared bootstrap environment refused") from error
+    temp, _ = committed_bootstrap(root, env, source)
+    for key in ("XTOOL_WORK", "DARWINKIT_KMP_INIT_SCRIPT", "KONAN_DATA_DIR", "KONAN_HOME", "KOTLIN_NATIVE_HOME"):
+        require(key not in env, "Ambient native/DarwinKit override refused before preparation")
+    for name in ("darwinkit-kmp", "darwinkit-repo", "darwinkit-xcode-extract"):
+        path = temp / name
+        require(not path.exists() and not path.is_symlink(), "Prior DarwinKit staging cannot be reused")
 
 
 def bootstrap_profile(root, env, source):
-    """Producer-only exception: exact derived options AND a live verified profile.
-
-    The general environment guard and Linux attestation/intake remain unchanged.
-    Only the helper's counter is omitted from before/after equality; all stable
-    provenance, installed-file/configuration hashes and owner facts remain bound.
-    """
-    check_environment({key: value for key, value in env.items() if key != "GRADLE_OPTS"})
-    helper = committed_bootstrap(root, env, source)
-    owned = helper.owned_root(env)
-    home = owned / "compiler" / "kotlin-native-prebuilt-macos-aarch64-2.2.21"
-    require(env.get("GRADLE_OPTS") == helper.NATIVE_HOME + str(home) + " " + helper.CACHE_OFF and
-            env.get("KONAN_DATA_DIR") == str(owned / "data"), "Exact derived private native options required")
-    try:
-        # Existing verify checks pins, owner, profile-only compiler edit, installed
-        # library hashes, blacklist, absent intermediates and no prebuilt receipts.
-        # It performs no downloads, Gradle invocation or native code execution.
-        helper.verify(env, Path(root))
-    except helper.BootstrapError as error:
-        raise Refusal("Source-built private native profile verification refused") from error
-    state = json_data(read_small(owned / helper.STATE))
-    require(positive(state.pop("verification_count")), "Missing live bootstrap verification")
-    return {"reviewed_files": dict(BOOTSTRAP_FILES), "profile": state}
+    """Verify the strict environment and staged DarwinKit Linux->Apple overlay."""
+    check_environment(env)
+    temp, scripts = committed_bootstrap(root, env, source)
+    overlay = validate_darwinkit_overlay(root, env, temp)
+    return {"darwinkit_scripts": scripts, "overlay": overlay}
 
 
 def git(root, *args):
@@ -412,8 +419,7 @@ def source_snapshot(root, sha, fresh=False):
 
 
 def ci_state(root, env, fresh=False, *, bootstrap=False):
-    if not bootstrap:
-        check_environment(env)
+    check_environment(env)
     source = source_snapshot(root, env.get("GITHUB_SHA", ""), fresh)
     version = committed_version(read_small(Path(root) / "gradle.properties"))
     eligible = candidate_eligible(env, version, source["source_sha"])
