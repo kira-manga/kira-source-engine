@@ -157,6 +157,7 @@ jobs:
             -Pkotlin.native.disableCompilerDaemon=true \
             -Pkotlin.native.jvmArgs=-Xmx4g \
             -Pkotlin.native.cacheKind=none \
+            -Pkotlin.native.binary.enableDebugTransparentStepping=false \
             :source-contract:compileKotlinIosArm64 \
             :source-engine:compileKotlinIosArm64 \
             :source-engine:compileKotlinIosSimulatorArm64 \

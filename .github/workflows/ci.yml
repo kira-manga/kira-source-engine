@@ -191,7 +191,8 @@ jobs:
             -Pkotlin.compiler.execution.strategy=in-process \
             -Pkotlin.native.disableCompilerDaemon=true \
             -Pkotlin.native.jvmArgs=-Xmx4g \
-            -Pkotlin.native.cacheKind=none "${roots[@]}" \
+            -Pkotlin.native.cacheKind=none \
+            -Pkotlin.native.binary.enableDebugTransparentStepping=false "${roots[@]}" \
             2>&1 | tee "$KIRA_CI_ROOT/diagnostics/production.log"
           # Exercise the remote-only API/mode without publishing or HTTP: builtin
           # plugin, no dependency repositories, synthetic credentials, cached runtime.
