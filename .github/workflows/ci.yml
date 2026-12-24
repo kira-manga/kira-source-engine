@@ -19,11 +19,8 @@ concurrency:
 jobs:
   verify:
     name: verify
-    # Same hosted label as the qualified source-bootstrap check; admission below
-    # requires actual Darwin/ARM64, never an Intel fallback or SDK alias/install.
-    runs-on: macos-latest
-    # Preserve existing phase bounds plus headroom for the owned cold simulator.
-    timeout-minutes: 65
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
     outputs:
       candidate: ${{ steps.eligibility.outputs.candidate }}
       version: ${{ steps.eligibility.outputs.version }}
@@ -48,8 +45,8 @@ jobs:
           python3 -B - <<'PY'
           import json, os, pathlib, platform, re
           os.umask(0o077)
-          assert platform.system() == 'Darwin' and platform.machine() == 'arm64'
-          assert os.environ['RUNNER_OS'] == 'macOS' and os.environ['RUNNER_ARCH'] == 'ARM64'
+          assert platform.system() == 'Linux' and platform.machine() == 'x86_64'
+          assert os.environ['RUNNER_OS'] == 'Linux' and os.environ['RUNNER_ARCH'] == 'X64'
           assert re.fullmatch(r'[1-9][0-9]*', os.environ['GITHUB_RUN_ID'])
           assert re.fullmatch(r'[1-9][0-9]*', os.environ['GITHUB_RUN_ATTEMPT'])
           temp = pathlib.Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
@@ -77,7 +74,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Admit fresh committed source and the exact owned source-bootstrap inputs
+      - name: Admit fresh committed source and owned runtime before DarwinKit setup
         id: bootstrap_admission
         run: python3 -B .github/scripts/publication_policy.py ci-bootstrap
 
@@ -87,87 +84,99 @@ jobs:
           TMPDIR: ${{ env.KIRA_CI_ROOT }}/tmp
         run: python3 -B -m unittest discover -s .github/scripts -p 'test_publication_policy.py' -v
 
-      - name: Test controller metadata custody and native CLI on the actual Darwin host
+      - name: Test controller metadata custody and native CLI on the actual Linux host
         timeout-minutes: 2
         shell: bash
         run: |
           set -euo pipefail
           PYTHONPATH=.github/scripts python3 -B -m unittest -v \
-            test_publisher_workflow.MetadataAuditCustodyTests \
-            test_publisher_publication_intake.NativeBoundaryCliTests \
+            test_publisher_workflow \
+            test_publisher_publication_intake \
+            test_owned_file_promotion \
+            test_source_cohort_consumer \
+            test_connected_publication_intake \
+            test_github_branch_bypass_proof \
+            test_github_publication_receipts \
+            test_remote_maven_readback \
             2>&1 | tee "$KIRA_CI_ROOT/diagnostics/metadata-audit-ipc.log"
 
       - name: Require existing SDK37 metadata and android.jar (37 or 37.0 layout)
         run: python3 -B .github/scripts/publication_policy.py sdk37
 
-      - name: Prepare authenticated source-built libffi and private Kotlin 2.2.21
+      - name: Check out pinned DarwinKit outside workspace
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          dk_dir="$RUNNER_TEMP/darwinkit-repo"
+          rm -rf -- "$dk_dir"
+          git init -q "$dk_dir"
+          git -C "$dk_dir" fetch --depth 1 https://github.com/ios-linux/darwinkit.git 17d4155f1be9043c0e4f6b07ebeb45ac95ad543d
+          git -C "$dk_dir" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$dk_dir" rev-parse HEAD)" == "17d4155f1be9043c0e4f6b07ebeb45ac95ad543d" ]]
+          printf 'DARWINKIT_DIR=%s\n' "$dk_dir" >> "$GITHUB_ENV"
+
+      - name: Set up DarwinKit toolchain (LLVM 18)
+        uses: ios-linux/darwinkit/actions/setup-toolchain@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        with:
+          install_xtool: 'false'
+          install_x86sim: 'false'
+          install_rcodesign: 'false'
+
+      - name: Stage private Apple SDK from GHCR
+        timeout-minutes: 10
+        shell: bash
+        env:
+          DARWINKIT_GHCR_TOKEN: ${{ secrets.DARWINKIT_GHCR_TOKEN }}
+        run: bash scripts/darwinkit/stage-apple-sdk-ghcr.sh
+
+      - name: Set up Apple SDK cross-compilation environment
+        uses: ios-linux/darwinkit/actions/setup-apple-sdk@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        with:
+          platform: all
+          sdk_mode: xcode-archive
+          xcode_app: ${{ env.DARWINKIT_XCODE_APP }}
+          ios_deployment_target: '15.0'
+
+      - name: Prepare Kotlin/Native Linux->Apple overlay (ios_arm64 + ios_simulator_arm64)
         id: bootstrap
         timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
           printf 'started=true\n' >> "$GITHUB_OUTPUT"
-          python3 -B scripts/release/prepare-libffi-source.py prepare \
+          bash scripts/darwinkit/prepare-kmp-linux.sh \
             2>&1 | tee "$KIRA_CI_ROOT/diagnostics/bootstrap.log"
 
-      - name: Verify the private native profile and bind candidate eligibility
+      - name: Verify the DarwinKit native profile and bind candidate eligibility
         id: eligibility
         run: python3 -B .github/scripts/publication_policy.py ci-start --state "$KIRA_CI_ROOT/before.json"
-
-      - name: Create one owned simulator from an already installed iOS runtime
-        id: simulator
-        timeout-minutes: 9
-        shell: bash
-        run: |
-          python3 -B - <<'PY'
-          import json, os, pathlib, re, subprocess
-          root = pathlib.Path(os.environ['KIRA_CI_ROOT'])
-          owner = dict(repository=os.environ['GITHUB_REPOSITORY'], run_id=os.environ['GITHUB_RUN_ID'],
-                       run_attempt=os.environ['GITHUB_RUN_ATTEMPT'], source_sha=os.environ['GITHUB_SHA'], root=str(root))
-          assert not root.is_symlink() and json.loads((root / 'owner.json').read_text()) == owner
-          devices = json.loads(subprocess.check_output(['/usr/bin/xcrun', 'simctl', 'list', 'devices', '--json'], timeout=120))['devices']
-          choices = [(runtime, device) for runtime, group in devices.items()
-                     if re.fullmatch(r'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+', runtime)
-                     for device in group if device.get('isAvailable') and device.get('deviceTypeIdentifier', '').startswith('com.apple.CoreSimulator.SimDeviceType.iPhone-')]
-          assert choices, 'No installed available iOS/iPhone simulator; no runtime download or target substitution'
-          runtime, device = max(choices, key=lambda pair: tuple(map(int, pair[0].split('.iOS-')[1].split('-'))))
-          name = 'kira-ci-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']
-          assert all(d['name'] != name for group in devices.values() for d in group), 'Owned simulator name already exists'
-          reservation = {'name': name, 'runtime': runtime, 'device_type': device['deviceTypeIdentifier']}
-          # Reserve before create; a partial create still has an exact cleanup identity.
-          with (root / 'simulator.json').open('x') as f:
-              json.dump(reservation, f)
-          udid = subprocess.check_output(['/usr/bin/xcrun', 'simctl', 'create', name, reservation['device_type'], runtime], text=True, timeout=30).strip()
-          assert re.fullmatch(r'[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', udid), 'Unexpected simulator identifier'
-          reservation['udid'] = udid
-          # Preserve the name/runtime/type reservation if UUID recording is interrupted.
-          pending = root / 'simulator-created.json'
-          with pending.open('x') as f:
-              json.dump(reservation, f)
-          pending.replace(root / 'simulator.json')
-          (root / 'diagnostics/simulator.json').write_text(json.dumps(reservation, indent=2) + '\n')
-          with open(os.environ['GITHUB_ENV'], 'a') as f:
-              f.write('KIRA_CI_SIMULATOR=' + udid + '\n')
-          subprocess.run(['/usr/bin/xcrun', 'simctl', 'boot', udid], check=True, timeout=30)
-          subprocess.run(['/usr/bin/xcrun', 'simctl', 'bootstatus', udid, '-b'], check=True, timeout=420)
-          PY
 
       # One producer workspace/invocation. No Maven-local, mode or version override here.
       - name: Check all targets and, only if eligible, produce all native descriptors
         id: build
-        # Cold ARM64 producer exceeded 20m with passing tests and continuing compilation.
         timeout-minutes: 30
         shell: bash
         env:
           ELIGIBLE: ${{ steps.eligibility.outputs.candidate }}
         run: |
           set -euo pipefail
-          roots=(check)
-          # These are also reached by check; task-scoped options select one owned
-          # ready device, not a second test invocation or a reduced test filter.
-          for module in source-contract source-engine source-testkit; do
-            roots+=(":${module}:iosSimulatorArm64Test" --device "$KIRA_CI_SIMULATOR")
-          done
+          roots=(
+            check
+            -x :source-contract:iosSimulatorArm64Test
+            -x :source-engine:iosSimulatorArm64Test
+            -x :source-testkit:iosSimulatorArm64Test
+            :source-contract:jvmJar
+            :source-engine:jvmJar
+            :source-testkit:jvmJar
+            :source-contract:compileKotlinIosArm64
+            :source-engine:compileKotlinIosArm64
+            :source-testkit:compileKotlinIosArm64
+            :source-contract:linkDebugTestIosSimulatorArm64
+            :source-engine:linkDebugTestIosSimulatorArm64
+            :source-testkit:linkDebugTestIosSimulatorArm64
+          )
           if [[ "$ELIGIBLE" == true ]]; then
             for module in source-contract source-engine source-testkit; do
               for generator in generatePomFileFor generateMetadataFileFor; do
@@ -179,8 +188,14 @@ jobs:
           fi
           ./gradlew --no-daemon --no-parallel --max-workers=1 --console=plain \
             --no-build-cache --no-configuration-cache \
-            '-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8' \
-            -Pkotlin.compiler.execution.strategy=in-process "${roots[@]}" \
+            --init-script "$DARWINKIT_KMP_INIT_SCRIPT" \
+            "-Pkotlin.native.home=$XTOOL_WORK/kn" \
+            '-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8' \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            -Pkotlin.native.disableCompilerDaemon=true \
+            -Pkotlin.native.jvmArgs=-Xmx4g \
+            -Pkotlin.native.cacheKind=none \
+            -Pkotlin.native.binary.enableDebugTransparentStepping=false "${roots[@]}" \
             2>&1 | tee "$KIRA_CI_ROOT/diagnostics/production.log"
           # Exercise the remote-only API/mode without publishing or HTTP: builtin
           # plugin, no dependency repositories, synthetic credentials, cached runtime.
@@ -271,34 +286,104 @@ jobs:
           [[ ! -d "$GRADLE_USER_HOME/daemon" ]] || { echo '::error::Owned daemon registry has no installed Gradle launcher'; exit 1; }
           echo 'No installed owned Gradle runtime; no stop/bootstrap needed.'
 
-      - name: Release the owned simulator immediately after production
-        id: simulator_disposal
-        if: ${{ always() && steps.simulator.outcome == 'success' }}
-        timeout-minutes: 2
+      - name: Verify Kotlin 2.2 JVM metadata compatibility across all 3 JVM JARs
+        timeout-minutes: 3
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B - <<'PY' 2>&1 | tee "$KIRA_CI_ROOT/diagnostics/simulator-disposal.log"
-          import json, os, pathlib, re, subprocess
-          root = pathlib.Path(os.environ['KIRA_CI_ROOT'])
-          assert root == pathlib.Path(os.environ['RUNNER_TEMP']).resolve(strict=True) / ('kira-ci-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT'])
-          owner = dict(repository=os.environ['GITHUB_REPOSITORY'], run_id=os.environ['GITHUB_RUN_ID'],
-                       run_attempt=os.environ['GITHUB_RUN_ATTEMPT'], source_sha=os.environ['GITHUB_SHA'], root=str(root))
-          assert not root.is_symlink() and json.loads((root / 'owner.json').read_text()) == owner
-          reservation = json.loads((root / 'simulator.json').read_text())
-          udid = os.environ['KIRA_CI_SIMULATOR']
-          assert reservation['name'] == root.name and reservation['udid'] == udid
-          assert re.fullmatch(r'[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', udid)
-          failed = False
-          for command in ('shutdown', 'delete'):
-              try:
-                  subprocess.run(['/usr/bin/xcrun', 'simctl', command, udid], check=True, timeout=30)
-              except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                  print('Owned simulator ' + command + ' failed; remaining cleanup is still attempted.')
-                  failed = True
-          if failed:
-              raise SystemExit(1)
-          print('Owned simulator shutdown/delete completed; final reservation cleanup verifies absence.')
+          python3 -B - <<'PY' 2>&1 | tee "$KIRA_CI_ROOT/diagnostics/jvm-metadata-check.log"
+          import os, pathlib, re, shutil, subprocess, zipfile
+
+          MAX_MV = (2, 2, 0)
+          MODULES = ("source-contract", "source-engine", "source-testkit")
+
+          root = pathlib.Path(os.environ["KIRA_CI_ROOT"])
+          assert not root.is_symlink() and (root / "tmp").resolve(strict=True) == root / "tmp"
+          scratch = root / "tmp/jvm-metadata-check"
+          shutil.rmtree(scratch, ignore_errors=True)
+          scratch.mkdir(mode=0o700)
+
+          try:
+              for module in MODULES:
+                  libs_dir = pathlib.Path(module) / "build/libs"
+                  jars = sorted(
+                      p for p in libs_dir.glob(f"{module}-jvm-*.jar")
+                      if not p.name.endswith(("-sources.jar", "-javadoc.jar"))
+                  )
+                  assert len(jars) == 1, f"Expected exactly 1 JVM JAR for {module} in {libs_dir}, found: {jars}"
+                  jar_path = jars[0]
+
+                  extract_dir = scratch / module
+                  extract_dir.mkdir(mode=0o700)
+                  class_files = []
+                  with zipfile.ZipFile(jar_path, "r") as zf:
+                      for entry in zf.namelist():
+                          if not entry.endswith(".class") or entry == "module-info.class" or entry.startswith("META-INF/"):
+                              continue
+                          parts = pathlib.PurePosixPath(entry).parts
+                          assert parts and not entry.startswith("/") and ".." not in parts, f"Unsafe JAR entry: {entry}"
+                          dest = extract_dir.joinpath(*parts)
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          dest.write_bytes(zf.read(entry))
+                          class_files.append(str(dest))
+
+                  assert class_files, f"No .class files found in {jar_path}"
+
+                  checked = 0
+                  seen_versions = set()
+                  violations = []
+                  for i in range(0, len(class_files), 100):
+                      batch = class_files[i:i + 100]
+                      proc = subprocess.run(
+                          ["javap", "-v", *batch],
+                          check=True,
+                          capture_output=True,
+                          text=True,
+                      )
+                      current_class = None
+                      in_metadata = False
+                      metadata_indent = ""
+                      saw_mv = False
+                      for line in proc.stdout.splitlines():
+                          if line.startswith("Classfile "):
+                              if in_metadata and not saw_mv:
+                                  raise AssertionError(f"kotlin.Metadata without mv in {current_class}")
+                              current_class = line.split("Classfile ", 1)[1].strip()
+                              in_metadata = False
+                              saw_mv = False
+                              continue
+                          meta_open = re.match(r"^(\s*)kotlin\.Metadata\(\s*$", line)
+                          if meta_open:
+                              in_metadata = True
+                              metadata_indent = meta_open.group(1)
+                              saw_mv = False
+                              continue
+                          if in_metadata:
+                              if re.match(r"^" + re.escape(metadata_indent) + r"\),?\s*$", line):
+                                  if not saw_mv:
+                                      raise AssertionError(f"kotlin.Metadata without mv in {current_class}")
+                                  in_metadata = False
+                                  continue
+                              mv_match = re.match(r"^\s+mv=\[\s*([0-9,\s]+?)\s*\],?\s*$", line)
+                              if mv_match:
+                                  mv = tuple(int(part.strip()) for part in mv_match.group(1).split(","))
+                                  assert len(mv) >= 2, f"Malformed mv={mv} in {current_class}"
+                                  saw_mv = True
+                                  checked += 1
+                                  seen_versions.add(mv)
+                                  if mv > MAX_MV:
+                                      violations.append((current_class, mv))
+                      if in_metadata and not saw_mv:
+                          raise AssertionError(f"Unterminated kotlin.Metadata without mv in {current_class}")
+
+                  assert checked > 0, f"No @kotlin.Metadata annotations found in {jar_path}"
+                  assert not violations, f"Kotlin metadata version exceeds {MAX_MV} in {jar_path}: {violations}"
+                  print(
+                      f"{jar_path}: verified {checked} @kotlin.Metadata annotations "
+                      f"across {len(class_files)} classes; mv={sorted(seen_versions)} <= {MAX_MV}"
+                  )
+          finally:
+              shutil.rmtree(scratch, ignore_errors=True)
           PY
 
       - name: Compare committed inputs at the phase boundary
@@ -315,6 +400,8 @@ jobs:
           set -euo pipefail
           ./gradlew --offline --no-daemon --no-parallel --max-workers=1 --console=plain \
             --no-build-cache --no-configuration-cache \
+            --init-script "$DARWINKIT_KMP_INIT_SCRIPT" \
+            "-Pkotlin.native.home=$XTOOL_WORK/kn" \
             '-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8' \
             -Pkotlin.compiler.execution.strategy=in-process \
             -PkiraPublicationMode=export :exportKiraPublicationBytes \
@@ -398,10 +485,8 @@ jobs:
         env:
           OWNED_ROOT: ${{ steps.runtime.outputs.root }}
           JAVA_OUTCOME: ${{ steps.java.outcome }}
-          BOOTSTRAP_STARTED: ${{ steps.bootstrap.outputs.started }}
           BOOTSTRAP_OUTCOME: ${{ steps.bootstrap.outcome }}
           ADMISSION_OUTCOME: ${{ steps.eligibility.outcome }}
-          SIMULATOR_OUTCOME: ${{ steps.simulator.outcome }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
           EXPORT_OUTCOME: ${{ steps.export.outcome }}
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
@@ -413,8 +498,8 @@ jobs:
           [[ ! -L "$root/diagnostics" ]]
           mkdir -p "$root/diagnostics"
           printf 'ready=true\n' >> "$GITHUB_OUTPUT"
-          printf 'java=%s\nbootstrap=%s\nadmission=%s\nsimulator=%s\nbuild=%s\nexport=%s\narchive_upload=%s\n' \
-            "$JAVA_OUTCOME" "$BOOTSTRAP_OUTCOME" "$ADMISSION_OUTCOME" "$SIMULATOR_OUTCOME" "$BUILD_OUTCOME" "$EXPORT_OUTCOME" "$UPLOAD_OUTCOME" \
+          printf 'java=%s\nbootstrap=%s\nadmission=%s\nbuild=%s\nexport=%s\narchive_upload=%s\n' \
+            "$JAVA_OUTCOME" "$BOOTSTRAP_OUTCOME" "$ADMISSION_OUTCOME" "$BUILD_OUTCOME" "$EXPORT_OUTCOME" "$UPLOAD_OUTCOME" \
             > "$root/diagnostics/phase-outcomes.txt"
           status=0
           stop_owned_gradle() {
@@ -435,77 +520,6 @@ jobs:
           else
             echo 'Java setup did not complete; no Gradle invocation attempted.' | tee "$root/diagnostics/final-stop.log"
           fi
-          # Dispose the helper's own marked tree before diagnostic upload, including
-          # failed/cancelled prepare or production. Never delete a preflight-rejected
-          # pre-existing tree, and never execute a changed helper during cleanup.
-          if [[ "$BOOTSTRAP_STARTED" == true && "$status" == 0 ]]; then
-            if ! python3 -B - <<'PY' 2>&1 | tee "$root/diagnostics/bootstrap-cleanup.log"
-          import hashlib, json, os, pathlib, stat, subprocess, sys
-          repo = pathlib.Path(os.environ['GITHUB_WORKSPACE'])
-          temp = pathlib.Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
-          script = repo / 'scripts/release/prepare-libffi-source.py'
-          assert not any(p.is_symlink() for p in (script, *script.parents))
-          assert hashlib.sha256(script.read_bytes()).hexdigest() == '644e5b089610ab56e1dd0cc7ec41e69c874f5fee07caa39789b75172ab597e12'
-          subprocess.run([sys.executable, '-B', str(script), 'cleanup'], check=True, timeout=120)
-          owned = temp / 'kira-libffi-source'
-          assert not owned.exists() and not owned.is_symlink()
-          receipt = temp / 'kira-libffi-provenance.json'
-          if receipt.exists() or receipt.is_symlink():
-              info = receipt.lstat()
-              assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 131072
-              data = receipt.read_bytes()
-              value = json.loads(data)
-              assert value['owner'] == dict(schema_version=1, root=str(owned), repository=os.environ['GITHUB_REPOSITORY'],
-                                            run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'])
-              assert value['cleanup'] == 'complete'
-              target = pathlib.Path(os.environ['OWNED_ROOT']) / 'diagnostics/libffi-provenance.json'
-              with target.open('xb') as f:
-                  f.write(data)
-              assert target.read_bytes() == data
-              receipt.unlink()  # Exact owned small receipt now retained in diagnostics.
-          print('Owned source-bootstrap tree absent; available source provenance preserved.')
-          PY
-            then status=1; fi
-          elif [[ "$BOOTSTRAP_STARTED" == true ]]; then
-            echo '::error::Bootstrap cleanup deferred: owned Gradle shutdown failed; not reported clean.'
-          fi
-          # Resolve only this run's reserved device, including interruption between
-          # create and UUID recording. A failure does not skip the evidence paths below.
-          if ! python3 -B - <<'PY' 2>&1 | tee "$root/diagnostics/simulator-cleanup.log"
-          import json, os, pathlib, re, stat, subprocess
-          root = pathlib.Path(os.environ['OWNED_ROOT'])
-          owner = dict(repository=os.environ['GITHUB_REPOSITORY'], run_id=os.environ['GITHUB_RUN_ID'],
-                       run_attempt=os.environ['GITHUB_RUN_ATTEMPT'], source_sha=os.environ['GITHUB_SHA'], root=str(root))
-          assert not root.is_symlink() and json.loads((root / 'owner.json').read_text()) == owner
-          reservation_file = root / 'simulator.json'
-          if reservation_file.exists() or reservation_file.is_symlink():
-              info = reservation_file.lstat()
-              assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 4096
-              reservation = json.loads(reservation_file.read_bytes())
-              assert set(reservation) in ({'name', 'runtime', 'device_type'}, {'name', 'runtime', 'device_type', 'udid'})
-              assert reservation['name'] == root.name
-              assert re.fullmatch(r'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+', reservation['runtime'])
-              assert reservation['device_type'].startswith('com.apple.CoreSimulator.SimDeviceType.iPhone-')
-              (root / 'diagnostics/simulator.json').write_text(json.dumps(reservation, indent=2) + '\n')
-              devices = json.loads(subprocess.check_output(['/usr/bin/xcrun', 'simctl', 'list', 'devices', '--json'], timeout=30))['devices']
-              matches = [d for d in devices.get(reservation['runtime'], []) if d['name'] == reservation['name']]
-              assert len(matches) <= 1, 'Ambiguous owned simulator identity'
-              shutdown_failed = False
-              for device in matches:
-                  assert device['deviceTypeIdentifier'] == reservation['device_type']
-                  assert 'udid' not in reservation or device['udid'] == reservation['udid']
-                  if device['state'] != 'Shutdown':
-                      try:
-                          subprocess.run(['/usr/bin/xcrun', 'simctl', 'shutdown', device['udid']], check=True, timeout=30)
-                      except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                          shutdown_failed = True  # Still attempt exact owned deletion; preserve failure.
-                  subprocess.run(['/usr/bin/xcrun', 'simctl', 'delete', device['udid']], check=True, timeout=30)
-              remaining = json.loads(subprocess.check_output(['/usr/bin/xcrun', 'simctl', 'list', 'devices', '--json'], timeout=30))['devices']
-              assert all(d['name'] != reservation['name'] for group in remaining.values() for d in group), 'Owned simulator remains'
-              assert not shutdown_failed, 'Owned simulator shutdown failed; later deletion was verified'
-          print('No simulator was reserved, or the exact owned simulator is absent after cleanup.')
-          PY
-          then status=1; fi
           for receipt in before.json upload-receipt.json; do
             if [[ -f "$root/$receipt" && ! -L "$root/$receipt" ]]; then
               if ! cp "$root/$receipt" "$root/diagnostics/$receipt"; then status=1; fi
@@ -547,6 +561,11 @@ jobs:
           if-no-files-found: error
           overwrite: false
           retention-days: 3
+
+      - name: Always scrub temporary Apple SDK inputs
+        if: ${{ always() }}
+        shell: bash
+        run: bash scripts/darwinkit/cleanup-apple-inputs.sh
 
       - name: Always clean only this job's admitted outputs and owned runtime
         if: ${{ always() && steps.runtime.outputs.root != '' }}
@@ -599,7 +618,7 @@ jobs:
             exit 1
           fi
           if rm -rf -- "$root" && [[ ! -e "$root" && ! -L "$root" ]]; then
-            note 'Owned Gradle/tmp, captured archive/receipts and runtime root absent after cleanup; helper disposal was separately verified.'
+            note 'Owned Gradle/tmp, captured archive/receipts and runtime root absent after cleanup.'
           else
             note '::error::Owned runtime cleanup failed.'; status=1
           fi

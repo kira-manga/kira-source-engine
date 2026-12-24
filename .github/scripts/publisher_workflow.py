@@ -134,8 +134,7 @@ def prepare(runtime, request, *, token, output=None):
     selected = select(request, runtime.context, token=token)
     reserved = [runtime.root, runtime.producer]
     if runtime.phase == "recheck":
-        reserved += [runtime.producer.with_name("tooling"), runtime.root.parent / "kira-libffi-source",
-                     runtime.root.parent / "kira-libffi-provenance.json"]
+        reserved += [runtime.producer.with_name("tooling")]
     policy.require(all(not path.exists() and not path.is_symlink() for path in reserved), "Workflow runtime reuse refused")
     runtime.root.mkdir(mode=0o700)
     write_private(runtime.root / "owner.json", encoded(runtime.owner()))
@@ -176,7 +175,7 @@ def inputs(runtime, selected, *, token):
         policy.git(runtime.producer, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                    "update-ref", policy.REF, observed, "0" * 40)
     archive = downloaded(runtime, "artifact", policy.ARCHIVE, policy.MAX_BYTES)
-    asset = private_file(runtime.root / policy.GH_DARWIN_ASSET)
+    asset = private_file(runtime.root / policy.GH_ASSET)
     policy.require(asset.stat().st_size <= 8 * policy.MAX_META, "Verifier asset bound exceeded")
     bundle = receipts.acquire_attestation_bundle(selected["producer"], token=token)
     proof = runtime.root / "attestation.json"
@@ -249,13 +248,15 @@ def stage_raw(runtime, selected, archive):
     return metadata
 
 
-def guarded_command(runtime, selected, metadata, record_sha256):
+def guarded_command(runtime, selected, metadata, record_sha256, env=None):
     producers = policy.text_lines(metadata["producers.txt"])
     policy.require(producers == sorted(set(producers)) and bool(producers) and policy.hex_value(record_sha256),
                    "Exact admitted producer command required")
+    darwinkit_args = owned_helpers().darwinkit_gradle_args(env) if env else []
     # Construction is not native execution or authority. No credential is ever an argument.
     return [str(runtime.producer / "gradlew"), "--no-daemon", "--no-parallel", "--max-workers=1",
-            "--no-build-cache", "--no-configuration-cache", "--console=plain", "-PkiraPublicationMode=promote-remote",
+            "--no-build-cache", "--no-configuration-cache", "--console=plain", *darwinkit_args,
+            "-PkiraPublicationMode=promote-remote",
             "-PkiraPublicationSealSha256=" + selected["producer"]["seal_sha256"],
             "-PkiraPublisherRecordSha256=" + record_sha256, ":promoteKiraPublicationBytes"] + [part for task in producers for part in ("-x", task)]
 
@@ -268,9 +269,10 @@ def owned_helpers():
 
 
 def runtime_environment(runtime, env):
-    # Only fixed owned homes and ordinary tool selectors; never ambient options or credentials.
-    ordinary = {key: env[key] for key in ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DEVELOPER_DIR") if key in env}
-    result = owned_helpers().child_environment(runtime, ordinary)
+    # Only fixed owned homes and ordinary tool/DarwinKit selectors; never ambient options or credentials.
+    owned = owned_helpers()
+    ordinary = {key: env[key] for key in ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", *owned.DARWINKIT_ENV_KEYS) if key in env}
+    result = owned.child_environment(runtime, ordinary)
     result.update(runtime.context)
     result.update({key: env[key] for key in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_ARCH", "GITHUB_ENV") if key in env})
     result["RUNNER_TEMP"] = str(runtime.root.parent)
@@ -452,14 +454,7 @@ def run_native(runtime, env, command, credentials, *, selected, audit_token):
 def tooling(runtime, selected, env):
     owned = owned_helpers()
     owned.toolchain(runtime, selected["producer"], env)
-    write_private(runtime.root / "bootstrap-started.json", encoded({"source_sha": selected["producer"]["source_sha"]}))
-    helper = owned.bootstrap(runtime)
-    helper.prepare(env, runtime.producer)
-    # prepare also emits these fixed values to GITHUB_ENV for later cleanup steps.
-    # Apply the exact authenticated profile in this process; never evaluate exports.
-    root = helper.owned_root(env)
-    env = env | {"GRADLE_OPTS": helper.NATIVE_HOME + str(root / "compiler/kotlin-native-prebuilt-macos-aarch64-2.2.21")
-                 + " " + helper.CACHE_OFF, "KONAN_DATA_DIR": str(root / "data")}
+    owned.profile(runtime, env)
     owned.warmup(runtime, selected["producer"], env)
     owned.profile(runtime, env)
     return env
@@ -518,7 +513,7 @@ def recheck(runtime, selection_sha256, record_sha256, *, token, package_token=No
     metadata = stage_raw(runtime, selected, archive)
     for name, value in metadata.items():
         write_private(diagnostics / name, value)
-    command = guarded_command(runtime, selected, metadata, record_sha256)
+    command = guarded_command(runtime, selected, metadata, record_sha256, env=env)
     policy.source_snapshot(runtime.control, runtime.context["GITHUB_WORKFLOW_SHA"], fresh=True)
     native = run_native(runtime, env, command, credentials, selected=selected, audit_token=audit_token)
     owned_helpers().profile(runtime, env)
@@ -601,9 +596,9 @@ def main(argv=None):
         policy.require(context["GITHUB_RUN_ID"].isascii() and context["GITHUB_RUN_ID"].isdigit()
                        and 0 < int(context["GITHUB_RUN_ID"]) <= 2**63 - 1 and context["GITHUB_RUN_ATTEMPT"] == "1",
                        "Exact first workflow attempt required")
-        policy.require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_OS") == "macOS"
-                       and env.get("RUNNER_ARCH") == "ARM64" and platform.system() == "Darwin" and platform.machine() == "arm64",
-                       "Actual hosted Darwin ARM64 required")
+        policy.require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_OS") == "Linux"
+                       and env.get("RUNNER_ARCH") == "X64" and platform.system() == "Linux" and platform.machine() == "x86_64",
+                       "Actual hosted Linux X64 required")
         workspace, temp = Path(env["GITHUB_WORKSPACE"]), Path(env["RUNNER_TEMP"])
         policy.require(workspace.is_absolute() and temp.is_absolute() and workspace.resolve(strict=True) == workspace
                        and temp.resolve(strict=True) == temp and not temp.is_relative_to(workspace)

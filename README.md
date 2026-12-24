@@ -2,6 +2,26 @@
 
 Platform-neutral Kotlin Multiplatform contracts and execution for Kira’s config-driven manga sources.
 
+## Current Release Status
+
+Two protected immutable publications have completed through the guarded `publish.yml`
+`promote-remote` route with complete remote byte readback:
+
+- **`0.2.6`** — Engine6 closed on **2026-10-19** (tag `v0.2.6`).
+- **`0.2.7`** — completed protected publication run **`39385353172`** (tag `v0.2.7`), pinned
+  by both `kira-app` and `kira-backend`.
+
+Published versions are immutable, and historical release success never authorizes another
+release. Every future publication remains subject to the active holds still in force:
+
+- **Ordinary `./gradlew publish` refusal** remains enforced in `build.gradle.kts` and
+  `gradle/publication-gates.gradle.kts` (even with `-PVERSION_NAME`).
+- **No tag-to-publish route** exists; tags never trigger remote package writes.
+- **Guarded single-owner `promote-remote`** requires explicit `workflow_dispatch`, named
+  owner approval in the `source-publication` environment (`prevent_self_review=false`, admin
+  bypass disabled), a fresh finite release window, an authoritatively unused complete 15-GAV
+  cohort, and complete remote readback.
+
 ## Current single-owner release policy
 
 The owner-authorized policy uses real PRs and required `verify` checks from GitHub
@@ -32,9 +52,11 @@ canonical JSON, source-config publication, checksums, and signatures. The provis
 cohort is not activated; its accepted offline evidence does not prove new-package availability
 or joint consumer-cutover acceptance.
 
-The package is built with Kotlin 2.2 while its public API and language level are capped at Kotlin
-2.1. This is intentional: the Spring backend uses Kotlin 2.1 and the mobile app uses Kotlin 2.4,
-so both consumers can read the same published metadata without skipping compiler checks.
+The package is built with Kotlin 2.4.21 on `ubuntu-24.04` (using `ios-linux/darwinkit` for
+`iosArm64` and `iosSimulatorArm64` cross-compilation) while its public API and language level
+are capped at Kotlin 2.2 (including explicit JVM target `apiVersion`/`languageVersion` 2.2).
+This keeps compiled JVM bytecode 100% compatible with `kira-backend` (Kotlin 2.2.21) as well
+as `kira-app` (Kotlin 2.4.21) without skipping compiler checks.
 
 ## Verification
 
@@ -51,41 +73,41 @@ ANDROID_HOME="$HOME/Library/Android/sdk" ./gradlew -PVERSION_NAME=0.1.0 \
 These commands are not evidence that release gates passed. CI selects Java21 and checks
 the existing SDK's API37 metadata and `android.jar`, accepting real `android-37` and
 `android-37.0` layouts. Conflicting SDK roots, missing prerequisites and wrong/preview APIs
-fail; CI does not install, rename or alias a platform to pass this check. Targets,
-publication components and Kotlin/API levels are unchanged. The committed
-`VERSION_NAME=0.2.7` is a **prospective engineering candidate, not a reserved or published
-version**; no tag or consumer pin changes with it. Historical version tags must not be moved
-to admit changed helper bytes. CI's candidate/noncandidate distinction
-is described below.
+fail; CI does not install, rename or alias a platform to pass this check. Targets and
+publication components are unchanged. Version `0.2.7` has already been published via protected
+run `39385353172` (tag `v0.2.7`) and is immutable; any future release must bump `VERSION_NAME`
+in `gradle.properties` to an unused canonical version rather than reusing `0.2.7` or moving
+historical version tags. CI's candidate/noncandidate distinction is described below.
 
-## Remote publication: current-source containment only
+## Remote publication containment (historical Stage A/B baseline; active holds remain in force)
 
-**Remote package publication is disabled in this source revision. Engine6 remains open.**
+> **Status reconciliation:** Engine6 closed with protected publication `0.2.6` (2026-10-19) and
+> `0.2.7` completed via protected run `39385353172` (see **Current Release Status** above).
+> The guarded single-owner `publish.yml` (`-PkiraPublicationMode=promote-remote`) is now live
+> behind `source-publication` approval, a fresh finite release window, unused-GAV verification,
+> and complete remote readback. The ordinary-build holds below remain fully in force.
 
-- `publish.yml` has no tag trigger. Its held manual workflow admits only this repository's
-  numeric identity and the campaign integration ref, with read-only permissions. Separate
-  control/producer checkouts and an explicit policy-read secret support fresh intake before
-  and after the selected native environment boundary. The trusted policy is currently
-  unconfigured, so it refuses before HTTP or environment selection; even after configuration,
-  the caller refuses before executing the constructed native publication command. No package
-  write permission or write credential is supplied. This is not exclusion of other workflows
-  or out-of-band writers, and does not remove the independent Gradle publication holds.
+- `publish.yml` has no tag trigger. Its guarded manual workflow admits only this repository's
+  numeric identity and the campaign integration ref. Separate control/producer checkouts and
+  explicit read/audit secrets enforce fresh intake before and after the `source-publication`
+  environment approval boundary. Only the post-approval `protected-recheck` job receives
+  `packages: write` and invokes `-PkiraPublicationMode=promote-remote`; ordinary `preflight`,
+  `access_check`, and `metadata_audit_check` jobs never receive write permission. This is not
+  exclusion of other workflows or out-of-band writers, and does not remove the independent
+  Gradle publication holds.
 - The three module builds no longer configure a remote publishing repository or its
   credentials. Their `maven-publish` plugins and local publication model are retained;
   the former GitHub-destination publication tasks are not configured by this source.
 - Each module's aggregate `publish` task explicitly refuses, including with a numeric
   `-PVERSION_NAME` override. `publishToMavenLocal` is not refused. Re-enabling a destination
-  or remote publisher requires a separately reviewed source change, not a property/secret
-  toggle. The explicit modes below add only one fixed owned-file destination. Forbidden
-  publication graphs are rejected before task execution, not merely by `publish.doFirst`.
+  or remote publisher outside the guarded `promote-remote` mode requires a separately reviewed
+  source change, not a property/secret toggle. Forbidden publication graphs are rejected before
+  task execution, not merely by `publish.doFirst`.
 
-This removes the present tag-to-package-write route; it is **not** an effective package-write
+This removes any tag-to-package-write route; it is **not** an effective package-write
 boundary against repository writers, historical/alternate workflows, init scripts or other
 out-of-band credentials. Do not use old commits or ad-hoc routes to bypass containment.
-No package access, protected environment, signed provenance, proven outgoing-byte gate or
-registry immutability follows from this source. The Stage A addition below still requires
-independent actual-diff review and separately admitted product validation; static inspection
-is not a native/package publication result.
+Static inspection alone is never a native/package publication result.
 
 ## Stage A: unqualified owned-file byte export and promotion
 
@@ -197,14 +219,18 @@ trusted production/approval nor remote immutability, external-writer exclusion o
 acceptance. The credential-absence check uses the separately reviewed, pinned Gradle9.6.1
 internal presence API (never credential values); no internal/custom publisher is used.
 
-## Stage B: check-only PRs and prospective candidate provenance, not a publisher
+## Stage B: check-only PRs and candidate provenance, not a publisher
 
-**The committed prospective version is `0.2.7`, not reserved or published.** PRs remain
-check-only: ordinary `check` coverage and the stdlib policy tests report **no candidate
-produced** and skip export, candidate artifact upload and attestation. Diagnostics are
-still retained. A green PR is not a producer receipt. An exact eligible integration push
+> **Historical milestone note:** Stage B established the candidate-only provenance pipeline
+> before the guarded `promote-remote` publisher was enabled; `0.2.6` and `0.2.7` (run
+> `39385353172`) have since been published as immutable versions (see **Current Release
+> Status**). All PR check-only and candidate-integrity invariants below remain in force.
+
+PRs remain check-only: ordinary `check` coverage and the stdlib policy tests report **no
+candidate produced** and skip export, candidate artifact upload and attestation. Diagnostics
+are still retained. A green PR is not a producer receipt. An exact eligible integration push
 can produce candidate bytes under the recipe below; this does not grant remote publication,
-prove unused registry coordinates, or claim a successful current-source package qualification.
+prove unused registry coordinates, or authorize reusing an already published version.
 
 `ci.yml` accepts pushes and PRs targeting only
 `remediation/production-readiness-2026-09-04`. There is no main/tag/dispatch/alternate-ref
@@ -356,14 +382,17 @@ trigger/permission/action/phase review remains a separate obligation.
 Gradle9.6.1's native publisher retries individual PUTs and can merely warn on SHA256/SHA512
 sidecar upload failures. The protected caller represents those semantics honestly:
 there is no blanket no-transport-retry guarantee, and Gradle exit0 is not complete remote
-readback. Remote qualification remains incomplete until actual hosted execution and complete
-readback succeed. Engine6 remains PARTIAL/open; source changes alone do not close it.
+readback. Engine6 closed with completed protected publication `0.2.6` (2026-10-19) and
+`0.2.7` followed via protected run `39385353172`; every future release still requires fresh
+hosted execution, complete remote readback, and consumer acceptance — source changes alone
+never authorize publication.
 
 ## Read-only release lineage observation
 
-The `lineage` increment added only local Git tag/version/ancestry checks and did not change
-workflows. The separate Stage B CI recipe is now wired as described above; the publisher
-and remote-publication containment remain unchanged. The read-only command is:
+*Historical increment note:* the `lineage` increment originally added only local Git
+tag/version/ancestry checks without changing workflows; the guarded publisher is now wired
+separately (see **Current Release Status**), while the read-only invariants of `lineage`
+remain unchanged. The read-only command is:
 
 ```bash
 python3 -B .github/scripts/publication_policy.py --root "$RELEASE_REPOSITORY" lineage \
@@ -427,8 +456,9 @@ Current-attempt readback happens last to reject already superseded producer runs
 a run or artifact can change afterward. Reacquire at each later decision boundary.
 No artifact bytes, attestation, package availability, branch protection, approval,
 or all-writer exclusion is proved by these metadata receipts alone. The connected
-intake below additionally runs the existing byte/native checks. Stage C's unconditional
-hold and the disabled publisher are unchanged. No remote publication is enabled.
+intake below additionally runs the existing byte/native checks. *(Historical note: this
+read-only adapter predates the guarded `promote-remote` attachment and never enables remote
+publication on its own.)*
 
 Focused synthetic HTTP-boundary tests (no real API, credentials or provenance):
 
@@ -455,9 +485,9 @@ There is no new CLI, receipt format or caller, and no workflow consumes this dor
 point. Reviewer membership, the self-review setting, administrator bypass and actual run approval
 are **not proved**; missing bypass metadata is not false. The policy list is read once:
 the last environment read neither revalidates nor freezes that list. Matching observations
-are not an atomic snapshot, reservation, authority or release permission. StageC's unconditional
-hold, disabled publisher, all-writer/registry and consumer holds remain. The separately selected
-prospective candidate version is not a release or registry reservation.
+are not an atomic snapshot, reservation, authority or release permission. *(Historical
+increment note: this read-only observation entry point predates the guarded `promote-remote`
+attachment; active release holds still apply to every future release.)*
 Focused synthetic tests are `test_github_publication_receipts.EnvironmentConfigurationAcquisitionTests`;
 their source is not a live API or protection qualification.
 
@@ -493,9 +523,9 @@ reuse the same byte/native and final-reread implementation.
 Success returns no cached receipt or release permission. The sequential API reads and
 filesystem rereads are **not an atomic snapshot or freshness lease**; metadata can change
 during final local rereads or after return. A later writer must reacquire at its own
-decision boundary. Protected approval, genuine hosted provenance interoperability,
-unused-GAV authority, all-writer exclusion and remote readback/consumers remain open;
-the unconditional Stage C hold and publisher containment are unchanged.
+decision boundary. *(Historical increment note: this read-only intake seam predates the
+guarded `promote-remote` attachment and never lifts any active release hold or authorizes
+publication.)*
 
 Focused connected-boundary tests use existing synthetic source/archive fixtures and a
 synthetic HTTP boundary; Git/native verification are mocked, not real provenance or API

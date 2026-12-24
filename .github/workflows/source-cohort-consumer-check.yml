@@ -65,7 +65,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: kira-manga/kira-app
-          ref: 820daa4485138a1a36465ac6688537e0aa47edd4
+          ref: c802b2d00df8b76afa727d6beaa74cfe2e4252e8
           path: app
           persist-credentials: false
       - name: Exact public Backend source candidate
@@ -132,8 +132,8 @@ jobs:
           github.ref == 'refs/heads/remediation/priority-sources-20261017' &&
           github.workflow_ref == 'kira-manga/kira-source-engine/.github/workflows/source-cohort-consumer-check.yml@refs/heads/remediation/priority-sources-20261017' &&
           github.workflow_sha == github.sha }}
-    runs-on: macos-latest
-    timeout-minutes: 92
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
     defaults:
       run:
         shell: bash
@@ -154,7 +154,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: kira-manga/kira-app
-          ref: 820daa4485138a1a36465ac6688537e0aa47edd4
+          ref: c802b2d00df8b76afa727d6beaa74cfe2e4252e8
           path: app
           persist-credentials: false
       - name: Download Engine's own immutable selected promotion artifact
@@ -176,17 +176,50 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: App authenticated Kotlin2.4 libffi bootstrap using actual Engine owner context
+      - name: Check out pinned DarwinKit outside workspace
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          umask 077
+          dk_dir="$RUNNER_TEMP/darwinkit-repo"
+          rm -rf -- "$dk_dir"
+          git init -q "$dk_dir"
+          git -C "$dk_dir" fetch --depth 1 https://github.com/ios-linux/darwinkit.git 17d4155f1be9043c0e4f6b07ebeb45ac95ad543d
+          git -C "$dk_dir" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$dk_dir" rev-parse HEAD)" == "17d4155f1be9043c0e4f6b07ebeb45ac95ad543d" ]]
+          printf 'DARWINKIT_DIR=%s\n' "$dk_dir" >> "$GITHUB_ENV"
+      - name: Set up DarwinKit toolchain (LLVM 18)
+        uses: ios-linux/darwinkit/actions/setup-toolchain@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        with:
+          install_xtool: 'false'
+          install_x86sim: 'false'
+          install_rcodesign: 'false'
+      - name: Stage private Apple SDK from GHCR
+        timeout-minutes: 10
+        env:
+          DARWINKIT_GHCR_TOKEN: ${{ secrets.DARWINKIT_GHCR_TOKEN }}
+        run: bash scripts/darwinkit/stage-apple-sdk-ghcr.sh
+      - name: Set up Apple SDK cross-compilation environment
+        uses: ios-linux/darwinkit/actions/setup-apple-sdk@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        with:
+          platform: all
+          sdk_mode: xcode-archive
+          xcode_app: ${{ env.DARWINKIT_XCODE_APP }}
+          ios_deployment_target: '15.0'
+      - name: Prepare Kotlin/Native Linux->Apple overlay (ios_arm64 + ios_simulator_arm64)
         timeout-minutes: 15
+        run: bash scripts/darwinkit/prepare-kmp-linux.sh
+      - name: Verify staged DarwinKit Linux->Apple native overlay
+        timeout-minutes: 2
         run: /usr/bin/python3 -B -E -s .github/scripts/source_cohort_consumer.py bootstrap
-      - name: App device and simulator compile plus Darwin tests against the exact selected cohort
-        timeout-minutes: 65
+      - name: App device and simulator compile plus test link against the exact selected cohort
+        timeout-minutes: 55
         run: /usr/bin/python3 -B -E -s .github/scripts/source_cohort_consumer.py app
-      - name: Always verify owned shutdown and remove only owned bootstrap
+      - name: Always verify owned shutdown before evidence and disposal
         if: ${{ always() && steps.runtime.outputs.root != '' }}
         timeout-minutes: 8
         run: /usr/bin/python3 -B -E -s .github/scripts/source_cohort_consumer.py finalize
-      - name: Retain bounded Apple consumer source binary and bootstrap evidence
+      - name: Retain bounded Apple consumer source binary and diagnostic evidence
         if: ${{ always() && steps.runtime.outputs.root != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -199,3 +232,6 @@ jobs:
         if: ${{ always() && steps.runtime.outputs.root != '' }}
         timeout-minutes: 2
         run: /usr/bin/python3 -B -E -s .github/scripts/source_cohort_consumer.py dispose
+      - name: Always scrub temporary Apple SDK inputs
+        if: ${{ always() }}
+        run: bash scripts/darwinkit/cleanup-apple-inputs.sh

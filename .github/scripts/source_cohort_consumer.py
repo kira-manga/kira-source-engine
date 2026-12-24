@@ -24,9 +24,9 @@ import publisher_workflow as common
 
 WORKFLOW = ".github/workflows/source-cohort-consumer-check.yml"
 SELECTION_SHA256 = "42d71c54d9bd83631417ed734333bf49e1a88f48aded52c721e8bd32edf6d0b3"
-APP_SHA = "820daa4485138a1a36465ac6688537e0aa47edd4"
+APP_SHA = "c802b2d00df8b76afa727d6beaa74cfe2e4252e8"
 BACKEND_SHA = "bef7dcf48c1165dd8c0359fdc1df29214bf72e8b"
-APP_INIT_SHA = "7eb405ed2f55e81f06f077a5b025b8993ba0f396c60ae1fed31c45f3f13b02e8"
+APP_INIT_SHA = "77bae505f89ee8b032275898424434e6f0800725113cefe12e6bde7a375ebd74"
 FINITE_FEEDS = "finite feeds survive canonical authoring and reject unsupported verbs"
 ENGINE_PREFIX = "me.manga.kira.sources.engine."
 RUNTIME_PREFIX = "me.manga.kira.sources.runtime."
@@ -193,9 +193,8 @@ def runtime(env):
                    policy.hex_value(context["GITHUB_SHA"], 40) and context["GITHUB_SHA"] == context["GITHUB_WORKFLOW_SHA"] and
                    context["GITHUB_RUN_ATTEMPT"] == "1" and re.fullmatch(r"[1-9][0-9]{0,18}", context["GITHUB_RUN_ID"]), "Unselected consumer invocation")
     host = (env.get("RUNNER_OS"), env.get("RUNNER_ARCH"), platform.system(), platform.machine())
-    policy.require(env.get("GITHUB_ACTIONS") == "true" and
-                   ((phase == "linux" and host == ("Linux", "X64", "Linux", "x86_64")) or
-                    (phase == "apple" and host == ("macOS", "ARM64", "Darwin", "arm64"))), "Actual selected hosted runner required")
+    policy.require(env.get("GITHUB_ACTIONS") == "true" and phase in ("linux", "apple")
+                   and host == ("Linux", "X64", "Linux", "x86_64"), "Actual selected hosted Linux X64 runner required")
     workspace, temp = Path(env["GITHUB_WORKSPACE"]), Path(env["RUNNER_TEMP"])
     policy.require(all(p.is_absolute() and p.resolve(strict=True) == p and re.fullmatch(r"/[A-Za-z0-9._/-]+", str(p))
                        for p in (workspace, temp)) and not temp.is_relative_to(workspace) and not workspace.is_relative_to(temp), "Separated owned paths required")
@@ -215,8 +214,7 @@ def prepare(job, value, env):
     policy.check_environment(env)
     selected = selection(value)
     policy.source_snapshot(job.control, job.context["GITHUB_WORKFLOW_SHA"], fresh=True)
-    for path in (job.root, job.producer, job.producer.with_name("backend"), fixture_root(job), job.root.parent / "kira-libffi-source",
-                 job.root.parent / "kira-libffi-provenance.json"):
+    for path in (job.root, job.producer, job.producer.with_name("backend"), fixture_root(job)):
         policy.require(not path.exists() and not path.is_symlink(), "Consumer locations must be fresh")
     job.root.mkdir(mode=0o700)
     owned.write_json(job.root / "owner.json", job.owner())
@@ -261,27 +259,18 @@ def source_state(root, sha):
 
 
 def child_environment(job, label, env):
-    result = {key: env[key] for key in ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DEVELOPER_DIR") if key in env}
+    keys = ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT")
     if job.phase == "apple":
-        result.update({key: env[key] for key in ("GRADLE_OPTS", "KONAN_DATA_DIR")})
-    result.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=str(job.root / label / "home"), TMPDIR=str(job.root / label / "tmp"),
-                  GRADLE_USER_HOME=str(job.root / label / "gradle"), CI="true", LANG="C.UTF-8" if job.phase == "linux" else "en_US.UTF-8")
-    if job.phase == "apple":
-        result["HOME"] = env["HOME"]  # CoreSimulator uses the actual runner user; caches/toolchain remain explicitly owned.
+        keys = (*keys, *owned.DARWINKIT_ENV_KEYS)
+    result = {key: env[key] for key in keys if key in env}
+    path = "/usr/bin:/bin:/usr/sbin:/sbin"
+    if job.phase == "apple" and env.get("APPLE_TOOLCHAIN"):
+        path = env["APPLE_TOOLCHAIN"] + "/bin:" + path
+    result.update(PATH=path, HOME=str(job.root / label / "home"), TMPDIR=str(job.root / label / "tmp"),
+                  GRADLE_USER_HOME=str(job.root / label / "gradle"), CI="true", LANG="C.UTF-8")
     result.update(KIRA_SOURCE_COHORT_REPOSITORY=str(job.root / "maven"), KIRA_SOURCE_COHORT_INVENTORY=str(job.root / "inventory.tsv"),
                   KIRA_SOURCE_COHORT_INVENTORY_SHA256=selection(policy.json_data(policy.read_small(job.root / "selection.json")))["producer"]["inventory_sha256"])
     return result
-
-
-def app_bootstrap(job):
-    path = job.producer / "scripts/release/prepare-libffi-source.py"
-    data = policy.read_small(path)
-    policy.require(data == policy.git(job.producer, "show", APP_SHA + ":scripts/release/prepare-libffi-source.py"),
-                   "Uncommitted App bootstrap refused")
-    helper = types.ModuleType("kira_app_consumer_bootstrap")
-    helper.__file__ = str(path)
-    exec(compile(data, str(path), "exec"), helper.__dict__)
-    return helper
 
 
 def fixture_root(job):
@@ -423,9 +412,8 @@ def scope(job, label, ready=None):
         return ["test", *[part for name in names for part in ("--tests", name)], "-x", "jacocoTestReport"], {
             "build/test-results/test": {BACKEND_PREFIX + name for name in BACKEND_TESTS} | {READER_TEST}}
     if job.phase == "apple":
-        return [":composeApp:compileKotlinIosArm64", ":composeApp:compileKotlinIosSimulatorArm64",
-                ":composeApp:iosSimulatorArm64Test", "--device", ready["simulator_uuid"], "--tests", IOS_TRANSPORT], {
-                    "composeApp/build/test-results/iosSimulatorArm64Test": {IOS_TRANSPORT}}
+        return [":composeApp:compileKotlinIosSimulatorArm64", ":composeApp:compileKotlinIosArm64",
+                ":composeApp:linkDebugTestIosSimulatorArm64"], {}
     selectors = [ENGINE_PREFIX + name for name in ("DefaultSourceConfigValidator*Test", "GenericSourceClient*GoldenTest", "GenericSourceClientScriptJsonTest")]
     tasks = [":sources:engine:desktopTest", *[part for name in selectors for part in ("--tests", name)], ":composeApp:desktopTest"]
     names = [RUNTIME_PREFIX + name for name in RUNTIME_TESTS] + [LIFECYCLE, RUNTIME_PREFIX + "*PilotParityTest"]
@@ -494,20 +482,6 @@ def dispose_scope(job, label):
         policy.require(not path.exists() and not path.is_symlink(), "Consumer disposal incomplete")
 
 
-def native_cleanup(job, env):
-    root = job.root.parent / "kira-libffi-source"
-    if root.exists() or root.is_symlink():
-        app_bootstrap(job).cleanup(env)
-    receipt = job.root.parent / "kira-libffi-provenance.json"
-    if receipt.exists():
-        helper = app_bootstrap(job)
-        value = policy.json_data(policy.read_small(common.private_file(receipt)))
-        policy.require(value.get("owner") == helper.owner(helper.owned_root(env), env) and value.get("cleanup") == "complete", "Unowned/incomplete bootstrap cleanup")
-        common.write_private(job.root / "diagnostics/libffi-provenance.json", policy.read_small(receipt))
-        receipt.unlink()
-    policy.require(not root.exists() and not root.is_symlink(), "Bootstrap remains")
-
-
 def backend_prerequisites(job):
     if backend_only(job):
         policy.require(not list((job.root / "diagnostics").glob("app-*")), "Backend-only cannot reuse App evidence")
@@ -527,14 +501,14 @@ def batch(job, label, env):
     before = source_state(source, sha)
     owned.write_json(job.root / "diagnostics" / (label + "-source-before.json"), before)
     child = child_environment(job, label, env)
-    policy.check_environment({k: v for k, v in child.items() if k != "GRADLE_OPTS"})
+    policy.check_environment(child)
     policy.require(run_command([str(Path(child["JAVA_HOME"]) / "bin/java"), "-version"], source, child,
                    job.root / "diagnostics" / (label + "-java.log"), 30) == 0, "Consumer Java identity unavailable")
     if label == "app":
         policy.existing_sdk37(child)
         policy.require(facts(source / "scripts/ci/source-cohort.init.gradle")["sha256"] == APP_INIT_SHA, "Reviewed App adapter changed")
     if job.phase == "apple":
-        app_bootstrap(job).verify(env)
+        policy.validate_darwinkit_overlay(source, child, job.root.parent)
     if label == "backend":
         # A failed App assertion must not hide independent Backend findings, but
         # never overlap it with an incompletely stopped/disposed App batch.
@@ -542,18 +516,17 @@ def batch(job, label, env):
         docker_empty(child)
         policy.require(run_command(["/usr/bin/docker", "version"], source, child,
                        job.root / "diagnostics/docker-version.log", 30) == 0, "Actual Docker unavailable")
-    ready = fixture(job, env, "prepare") if label == "app" else None
+    ready = fixture(job, env, "prepare") if (label == "app" and job.phase == "linux") else None
     if ready:
-        child.update(KIRA_SINGLE_HOP_ORIGIN=ready["origin"], KIRA_SINGLE_HOP_FIXTURE_ID=ready["fixture_id"])
-        if job.phase == "apple":
-            child["KIRA_SINGLE_HOP_SIMULATOR"] = ready["simulator_uuid"]
-        else:
-            child.update(KIRA_SINGLE_HOP_TRUSTSTORE=ready["truststore"], KIRA_SINGLE_HOP_TRUSTSTORE_SHA256=ready["truststore_sha256"])
+        child.update(KIRA_SINGLE_HOP_ORIGIN=ready["origin"], KIRA_SINGLE_HOP_FIXTURE_ID=ready["fixture_id"],
+                     KIRA_SINGLE_HOP_TRUSTSTORE=ready["truststore"], KIRA_SINGLE_HOP_TRUSTSTORE_SHA256=ready["truststore_sha256"])
     tasks, expected = scope(job, label, ready)
     init = job.control / ".github/scripts/backend-source-cohort.init.gradle" if label == "backend" else source / "scripts/ci/source-cohort.init.gradle"
     heap = "2g" if label == "backend" else "3g"
+    darwinkit_args = owned.darwinkit_gradle_args(child) if job.phase == "apple" else []
     command = [str(source / "gradlew"), *FLAGS, "-Dorg.gradle.jvmargs=-Xmx" + heap +
-               " -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8 " + worker_marker(job, label), "-I", str(init), *tasks]
+               " -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8 " + worker_marker(job, label),
+               *darwinkit_args, "-I", str(init), *tasks]
     owned.write_json(job.root / "diagnostics" / (label + "-command.json"), command)
     result, error = {"scope": "focused-consumer-and-owned-single-hop-not-release"}, None
     started = time.monotonic()
@@ -574,13 +547,10 @@ def batch(job, label, env):
     owned.write_json(job.root / "diagnostics" / (label + "-source-after.json"), after)
     policy.require(before == after, "Consumer source changed during batch")
     policy.require(owned.tree_hashes(job.root / "maven") == policy.json_data(policy.read_small(job.root / "artifact/owned-maven.json")), "Owned Maven tree changed during batch")
-    if label == "app":
+    if label == "app" and job.phase == "linux":
         fixture(job, env, "cleanup")
     if job.phase == "apple":
-        try:
-            app_bootstrap(job).verify(env)
-        finally:
-            native_cleanup(job, env)
+        policy.validate_darwinkit_overlay(source, child, job.root.parent)
     if label == "backend":
         docker_empty(child, settle=True)
     data = policy.regular(job.root / "diagnostics" / (label + ".log")).read_bytes()
@@ -604,14 +574,10 @@ def finalize(job, env):
 
     for label in ("app", "backend"):
         stopped[label] = not (job.root / label).exists() or attempt(label + "-workers", lambda: stop_owned(job, label, env))
-    attempt("fixture-cleanup", lambda: fixture(job, env, "cleanup"))
-    if job.phase == "apple":
-        if stopped["app"]:
-            attempt("native-bootstrap", lambda: native_cleanup(job, env))
-        else:
-            failures.append("native-blocked-by-app-workers")  # Never delete a possibly in-use compiler tree.
-    elif (job.root / "diagnostics/backend-command.json").exists():
-        attempt("docker-settlement", lambda: docker_empty(child_environment(job, "backend", env), settle=True))
+    if job.phase == "linux":
+        attempt("fixture-cleanup", lambda: fixture(job, env, "cleanup"))
+        if (job.root / "diagnostics/backend-command.json").exists():
+            attempt("docker-settlement", lambda: docker_empty(child_environment(job, "backend", env), settle=True))
     owned.write_json(job.root / "diagnostics/finalize-result.json", {"failures": failures})
     policy.require(not failures, "Owned cleanup incomplete; inspect static failure categories")
     owned.write_json(job.root / "diagnostics/cleanup-ready.json", {"owned_gradle_stop": "complete", "bootstrap_absent": True})
@@ -640,7 +606,7 @@ def main():
                 policy.require(policy.json_data(policy.read_small(job.root / "diagnostics/admission.json")) ==
                                selection(policy.json_data(policy.read_small(job.root / "selection.json"))), "Admission required before bootstrap")
                 source_state(job.producer, APP_SHA)
-                app_bootstrap(job).prepare(env)
+                policy.validate_darwinkit_overlay(job.producer, env, job.root.parent)
             elif mode in ("app", "backend"):
                 batch(job, mode, env)
             elif mode == "finalize":

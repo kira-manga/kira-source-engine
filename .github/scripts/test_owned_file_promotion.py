@@ -22,7 +22,7 @@ class OwnedFilePromotionTests(fixtures.OwnedFixture):
         super().setUp()
         self.bundle, self.payloads, files = fixtures.bundle_fixture()
         self.tools = {"java.runtime.version": "21.0.12.1+1-LTS", "java.vendor": "Eclipse Adoptium",
-                      "os.name": "Mac OS X", "os.arch": "aarch64"}
+                      "os.name": "Linux", "os.arch": "amd64"}
         model = policy.text_lines(self.bundle["model.tsv"]) + [f"tool\t{k}\t{v}" for k, v in self.tools.items()]
         self.bundle["model.tsv"] = ("\n".join(sorted(model)) + "\n").encode()
         fixtures.reseal(self.bundle)
@@ -46,7 +46,7 @@ class OwnedFilePromotionTests(fixtures.OwnedFixture):
             (self.job.root / name).mkdir(mode=0o700)
         caller.write_json(self.job.root / "selection.json", self.selected)
         shutil.copyfile(self.archive, self.job.root / "artifact" / policy.ARCHIVE)
-        common.write_private(self.job.root / policy.GH_DARWIN_ASSET, b"synthetic; not a native verifier")
+        common.write_private(self.job.root / policy.GH_ASSET, b"synthetic; not a native verifier")
         self.env = {"JAVA_HOME": "/fixture/jdk", "GITHUB_TOKEN": "not-for-children",
                     "KIRA_INTAKE_READ_TOKEN": "also-not-for-children", "ORG_GRADLE_PROJECT_FAKE": "not-for-children",
                     "JAVA_TOOL_OPTIONS": "not-for-children", "PATH": "/untrusted", "HOME": "/untrusted"}
@@ -69,13 +69,13 @@ class OwnedFilePromotionTests(fixtures.OwnedFixture):
         workspace.mkdir()
         temp.mkdir()
         env = self.context | {"GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(temp),
-                              "GITHUB_ACTIONS": "true", "RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64"}
-        with mock.patch.object(caller.platform, "system", return_value="Darwin"), \
-                mock.patch.object(caller.platform, "machine", return_value="arm64"):
+                              "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}
+        with mock.patch.object(caller.platform, "system", return_value="Linux"), \
+                mock.patch.object(caller.platform, "machine", return_value="x86_64"):
             self.assertEqual(caller.runtime(env).producer, workspace / "producer")
             for key, value in (("GITHUB_REF", policy.REF), ("GITHUB_REPOSITORY_ID", "1"),
                                ("GITHUB_WORKFLOW_SHA", "e" * 40), ("GITHUB_EVENT_NAME", "pull_request"),
-                               ("GITHUB_RUN_ATTEMPT", "2"), ("RUNNER_ARCH", "X64")):
+                               ("GITHUB_RUN_ATTEMPT", "2"), ("RUNNER_ARCH", "ARM64")):
                 with self.subTest(key=key), self.assertRaises(policy.Refusal):
                     caller.runtime(env | {key: value})
 
@@ -117,6 +117,13 @@ class OwnedFilePromotionTests(fixtures.OwnedFixture):
         self.assertEqual(command[-1], ":promoteKiraPublicationBytes")
         self.assertNotIn("promote-remote", " ".join(command))
         self.assertFalse(any("VERSION_NAME" in part or "MavenLocal" in part or "init-script" in part for part in command))
+        dk_command = caller.promotion_command(
+            self.job, self.selected, bundle,
+            {"DARWINKIT_KMP_INIT_SCRIPT": "/tmp/darwinkit/repos.init.gradle", "XTOOL_WORK": "/tmp/darwinkit-kmp"},
+        )
+        self.assertIn("--init-script", dk_command)
+        self.assertIn("/tmp/darwinkit/repos.init.gradle", dk_command)
+        self.assertIn("-Pkotlin.native.home=/tmp/darwinkit-kmp/kn", dk_command)
         for line in policy.text_lines(bundle["model.tsv"]):
             row = line.split("\t")
             if row[0] == "output":
@@ -134,7 +141,7 @@ class OwnedFilePromotionTests(fixtures.OwnedFixture):
         with mock.patch.object(policy, "existing_sdk37"), mock.patch.object(caller.subprocess, "run", return_value=output(self.tools)) as run:
             self.assertEqual(caller.toolchain(self.job, self.selected, self.env), self.tools)
             self.assertNotIn("GITHUB_TOKEN", run.call_args.kwargs["env"])
-            for changes in ({"java.runtime.version": "21.0.12+1-LTS"}, {"java.vendor": "Another vendor"}, {"os.arch": "x86_64"}):
+            for changes in ({"java.runtime.version": "21.0.12+1-LTS"}, {"java.vendor": "Another vendor"}, {"os.arch": "aarch64"}):
                 run.return_value = output(self.tools | changes)
                 with self.subTest(changes=changes), self.assertRaises(policy.Refusal):
                     caller.toolchain(self.job, self.selected, self.env)
@@ -240,9 +247,10 @@ class OwnedFilePromotionTests(fixtures.OwnedFixture):
         policy.expected_identity(selected)
         self.assertEqual((selected["source_sha"], selected["run_id"], selected["run_attempt"]), (SELECTED_SHA, SELECTED_RUN, 1))
         for required in ("github.repository_id == '1310736214'", "github.run_attempt == 1", caller.CONTROL_REF,
-                         "github.workflow_sha == github.sha", "persist-credentials: false", "java-version: '21'"):
+                         "github.workflow_sha == github.sha", "persist-credentials: false", "java-version: '21'",
+                         "runs-on: ubuntu-24.04"):
             self.assertIn(required, text)
-        for forbidden in ("secrets.", "packages:", "id-token:", "environment:", "cache:", "promote-remote",
+        for forbidden in ("macos-", "secrets.KIRA_", "packages:", "id-token:", "environment:", "cache:", "promote-remote",
                           "publishToMavenLocal", "ci-start", "simctl", "./gradlew check", "exportKiraPublicationBytes"):
             self.assertNotIn(forbidden, text)
         self.assertLess(text.index(".py intake"), text.index(".py bootstrap"))

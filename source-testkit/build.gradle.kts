@@ -11,8 +11,8 @@ plugins {
 
 kotlin {
     compilerOptions {
-        languageVersion.set(KotlinVersion.KOTLIN_2_1)
-        apiVersion.set(KotlinVersion.KOTLIN_2_1)
+        languageVersion.set(KotlinVersion.KOTLIN_2_2)
+        apiVersion.set(KotlinVersion.KOTLIN_2_2)
     }
 
     android {
@@ -24,7 +24,12 @@ kotlin {
         compilerOptions.jvmTarget.set(JvmTarget.JVM_11)
     }
 
-    jvm()
+    jvm {
+        compilerOptions {
+            apiVersion.set(KotlinVersion.KOTLIN_2_2)
+            languageVersion.set(KotlinVersion.KOTLIN_2_2)
+        }
+    }
     iosArm64()
     iosSimulatorArm64()
     applyDefaultHierarchyTemplate()
