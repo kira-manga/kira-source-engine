@@ -56,6 +56,12 @@ READER_TEST = BACKEND_PREFIX + "validation.SourceConfigValidatorReaderCapability
 FLAGS = ["--no-daemon", "--no-parallel", "--max-workers=1", "--no-build-cache", "--no-configuration-cache",
          "--dependency-verification=strict", "--console=plain", "--stacktrace", "-Pkotlin.compiler.execution.strategy=in-process",
          "-Pandroid.builder.sdkDownload=false", "-Porg.gradle.java.installations.auto-download=false"]
+APPLE_KN_FLAGS = [
+    "-Pkotlin.native.disableCompilerDaemon=true",
+    "-Pkotlin.native.jvmArgs=-Xmx4g",
+    "-Pkotlin.native.cacheKind=none",
+    "-Pkotlin.native.binary.enableDebugTransparentStepping=false",
+]
 
 
 def selection(value):
@@ -523,7 +529,7 @@ def batch(job, label, env):
     tasks, expected = scope(job, label, ready)
     init = job.control / ".github/scripts/backend-source-cohort.init.gradle" if label == "backend" else source / "scripts/ci/source-cohort.init.gradle"
     heap = "2g" if label == "backend" else "3g"
-    darwinkit_args = owned.darwinkit_gradle_args(child) if job.phase == "apple" else []
+    darwinkit_args = [*owned.darwinkit_gradle_args(child), *APPLE_KN_FLAGS] if job.phase == "apple" else []
     command = [str(source / "gradlew"), *FLAGS, "-Dorg.gradle.jvmargs=-Xmx" + heap +
                " -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8 " + worker_marker(job, label),
                *darwinkit_args, "-I", str(init), *tasks]

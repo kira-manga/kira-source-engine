@@ -48,17 +48,25 @@ internal object Transforms {
         // collapse whitespace runs, trim. Kept faithful so config-driven descriptions match legacy.
         "clean-html" -> STRIP_HTML.replace(value, "")
             .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
             .replace("&#39;", "'")
+            .replace("&amp;", "&")
             .replace(WHITESPACE, " ")
             .trim()
         // Mirror of legacy formatChapterNumber: a whole-valued number drops its fractional ".0".
-        "format-number" -> value.toDoubleOrNull()?.let { d ->
-            if (d == d.toLong().toDouble()) d.toLong().toString() else d.toString()
-        } ?: value
+        "format-number" -> {
+            val trimmed = value.trim()
+            trimmed.toLongOrNull()?.toString()
+                ?: trimmed.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { d ->
+                    if (d in -EXACT_DOUBLE_INT_BOUND..EXACT_DOUBLE_INT_BOUND && d == d.toLong().toDouble()) {
+                        d.toLong().toString()
+                    } else {
+                        d.toString()
+                    }
+                } ?: value
+        }
         // Render as a Double's canonical string (e.g. "8" -> "8.0"), matching a Kotlin `Double.toString()`
         // boundary like Azora's `averageRating?.toString()`. Non-numeric / blank values pass through.
         "decimal" -> value.toDoubleOrNull()?.toString() ?: value
@@ -76,7 +84,7 @@ internal object Transforms {
                 value
             } else {
                 runCatching {
-                    val matches = Regex(pattern).findAll(value).toList()
+                    val matches = Regex(pattern).findAll(value)
                     val match = if (spec.args["which"] == "last") matches.lastOrNull() else matches.firstOrNull()
                     val group = spec.args["group"]?.toIntOrNull() ?: 0
                     match?.groupValues?.getOrNull(group)?.takeIf { it.isNotEmpty() } ?: value
@@ -96,4 +104,5 @@ internal object Transforms {
 
     private val STRIP_HTML = Regex("<[^>]*>")
     private val WHITESPACE = Regex("\\s+")
+    private const val EXACT_DOUBLE_INT_BOUND = 9.007199254740992E15
 }

@@ -3,6 +3,7 @@ package me.manga.kira.source.engine.internal
 import me.manga.kira.source.contracts.model.TransformSpec
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 
 class TransformsTest {
     private fun t(fn: String, args: Map<String, String> = emptyMap()) = TransformSpec(fn = fn, args = args)
@@ -62,6 +63,8 @@ class TransformsTest {
         // Mirrors legacy cleanHtmlContent (Azora descriptions).
         val raw = "<p>Pirates  &amp; adventure</p>\n  &quot;quoted&quot;&nbsp;&#39;x&#39;  <br>"
         assertEquals("Pirates & adventure \"quoted\" 'x'", Transforms.apply(raw, listOf(t("clean-html"))))
+        // &amp; is decoded last so double-encoded entities are not unescaped twice.
+        assertEquals("&lt;script&gt; &nbsp;", Transforms.apply("&amp;lt;script&amp;gt; &amp;nbsp;", listOf(t("clean-html"))))
     }
 
     @Test
@@ -70,6 +73,14 @@ class TransformsTest {
         assertEquals("12", Transforms.apply("12", listOf(t("format-number"))))
         assertEquals("12.5", Transforms.apply("12.5", listOf(t("format-number"))))
         assertEquals("abc", Transforms.apply("abc", listOf(t("format-number")))) // non-numeric passes through
+        // Preserves exact 64-bit longs beyond 2^53 and does not saturate huge doubles or non-finite strings.
+        assertEquals("9007199254740993", Transforms.apply("9007199254740993", listOf(t("format-number"))))
+        assertEquals("9223372036854775807", Transforms.apply("9223372036854775807", listOf(t("format-number"))))
+        assertEquals(1e20.toString(), Transforms.apply("1e20", listOf(t("format-number"))))
+        assertNotEquals(Long.MAX_VALUE.toString(), Transforms.apply("9223372036854775808.0", listOf(t("format-number"))))
+        assertEquals("NaN", Transforms.apply("NaN", listOf(t("format-number"))))
+        assertEquals("Infinity", Transforms.apply("Infinity", listOf(t("format-number"))))
+        assertEquals("-Infinity", Transforms.apply("-Infinity", listOf(t("format-number"))))
     }
 
     @Test

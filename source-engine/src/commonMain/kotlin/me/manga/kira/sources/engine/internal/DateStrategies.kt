@@ -17,14 +17,18 @@ internal object DateStrategies {
         val value = raw.trim()
         if (value.isEmpty()) return null
         return when (strategy) {
-            "epoch-seconds" -> value.toLongOrNull()?.let { epochToDate(it * 1000) }
-            "epoch-millis" -> value.toLongOrNull()?.let { epochToDate(it) }
+            "epoch-seconds" -> value.toLongOrNull()?.let { epochSecondsToDate(it) }
+            "epoch-millis" -> value.toLongOrNull()?.let { epochMillisToDate(it) }
             // default: ISO-8601 date or date-time prefix (e.g. "2024-01-15" / "2024-01-15T10:00:00Z")
             else -> runCatching { LocalDate.parse(value.substringBefore('T')) }.getOrNull()
         }
     }
 
     @OptIn(kotlin.time.ExperimentalTime::class)
-    private fun epochToDate(millis: Long): LocalDate? =
+    private fun epochSecondsToDate(seconds: Long): LocalDate? =
+        runCatching { Instant.fromEpochSeconds(seconds).toLocalDateTime(TimeZone.UTC).date }.getOrNull()
+
+    @OptIn(kotlin.time.ExperimentalTime::class)
+    private fun epochMillisToDate(millis: Long): LocalDate? =
         runCatching { Instant.fromEpochMilliseconds(millis).toLocalDateTime(TimeZone.UTC).date }.getOrNull()
 }

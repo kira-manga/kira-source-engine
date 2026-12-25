@@ -42,7 +42,12 @@ class DeclarationCapabilitiesTest {
             )
             assertEquals(findings.size, findings.distinct().size, fixture.id)
             val result = validator.validate(document(fixture.source))
-            assertEquals(fixture.expectedFindings.isEmpty(), result.isValid, "${fixture.id}: ${result.errors}")
+            if (fixture.id == "hidden_placeholder_is_not_a_runtime_binding_guarantee") {
+                assertFalse(result.isValid, "${fixture.id}: validator must reject conditional path-target filter")
+                assertTrue(result.errors.any { "visibleWhen" in it && "path-target" in it }, "${fixture.id}: ${result.errors}")
+            } else {
+                assertEquals(fixture.expectedFindings.isEmpty(), result.isValid, "${fixture.id}: ${result.errors}")
+            }
             for (finding in fixture.expectedFindings) {
                 assertTrue(result.errors.any { finding.path in it && "[${finding.code}]" in it }, fixture.id)
             }
@@ -205,6 +210,7 @@ class DeclarationCapabilitiesTest {
     fun conditional_filter_acceptance_is_explicitly_not_a_dynamic_binding_guarantee() = runTest {
         val source = DeclarationCapabilityFixtures.conditionalPlaceholder
         assertEquals(emptyList(), capabilities.validate(source))
+        assertFalse(validator.validate(document(source)).isValid)
         val requests = mutableListOf<SourceRequest>()
         val transport = SourceTransport { request ->
             requests += request

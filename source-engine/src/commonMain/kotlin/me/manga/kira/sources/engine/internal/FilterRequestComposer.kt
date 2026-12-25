@@ -85,7 +85,12 @@ internal object FilterRequestComposer {
                     // (`path` is validator-guaranteed a non-empty default; this is the defensive floor.)
                     "path" -> templateVars[request.param] = ""
                     "body-json" -> templateVars[request.param] = if (request.encode == "json-array") "[]" else ""
-                    "header" -> if (!request.omitIfEmpty) putHeader(headerEntries, request.param, "")
+                    "header" -> if (!request.omitIfEmpty) {
+                        if (!HeaderNamePolicy.isHttpFieldName(request.param)) {
+                            return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+                        }
+                        putHeader(headerEntries, request.param, "")
+                    }
                     else -> if (!request.omitIfEmpty) addPairs(filter, listOf(""), queryPairs, formEntries)
                 }
                 continue
@@ -95,7 +100,7 @@ internal object FilterRequestComposer {
                 "query", "form" -> addPairs(filter, values, queryPairs, formEntries)
                 "header" -> {
                     val headerValue = headerValueOf(request, values)
-                    if (containsControlChar(headerValue)) {
+                    if (!HeaderNamePolicy.isHttpFieldName(request.param) || !HeaderNamePolicy.isValidHeaderValue(headerValue)) {
                         return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
                     }
                     putHeader(headerEntries, request.param, headerValue)
@@ -133,8 +138,11 @@ internal object FilterRequestComposer {
         pairs: List<Pair<String, String>>,
     ): String {
         if (pairs.isEmpty()) return url
+        val fragmentIndex = url.indexOf('#')
+        val base = if (fragmentIndex >= 0) url.substring(0, fragmentIndex) else url
+        val fragment = if (fragmentIndex >= 0) url.substring(fragmentIndex) else ""
         val queryString = pairs.joinToString("&") { (name, value) -> "${UrlEncode.encode(name)}=${UrlEncode.encode(value)}" }
-        return url + (if (url.contains('?')) "&" else "?") + queryString
+        return base + (if (base.contains('?')) "&" else "?") + queryString + fragment
     }
 
     private fun addPairs(
@@ -174,9 +182,6 @@ internal object FilterRequestComposer {
         headerEntries[name] = value
     }
 
-    private fun containsControlChar(value: String): Boolean =
-        value.any { it.code < 0x20 || it.code == 0x7F }
-
     /**
      * The filter's LOGICAL value: selection if present, else default. Select/multiselect values are
      * pruned to declared options and re-ordered to option-declaration order (deterministic across
@@ -194,7 +199,7 @@ internal object FilterRequestComposer {
             "select" -> orderedKnownValues(filter, raw).take(1)
             "multiselect" -> orderedKnownValues(filter, raw)
             "toggle" -> listOf(if (raw.firstOrNull() == "true") "true" else "false")
-            "number" -> raw.take(1).filter { it.isNotBlank() && it.toDoubleOrNull() != null }
+            "number" -> raw.take(1).filter { it.isNotBlank() && it.toDoubleOrNull()?.takeIf { n -> n.isFinite() } != null }
             else -> raw.take(1).filter { it.isNotBlank() } // text
         }
     }
