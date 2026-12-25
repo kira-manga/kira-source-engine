@@ -33,13 +33,21 @@ internal object Transforms {
         "decimal",
     )
 
-    fun apply(value: String, specs: List<TransformSpec>): String {
+    fun apply(
+        value: String,
+        specs: List<TransformSpec>,
+        compiledRegexes: Map<String, Regex> = emptyMap(),
+    ): String {
         var acc = value
-        for (spec in specs) acc = applyOne(acc, spec)
+        for (spec in specs) acc = applyOne(acc, spec, compiledRegexes)
         return acc
     }
 
-    private fun applyOne(value: String, spec: TransformSpec): String = when (spec.fn) {
+    private fun applyOne(
+        value: String,
+        spec: TransformSpec,
+        compiledRegexes: Map<String, Regex>,
+    ): String = when (spec.fn) {
         "trim" -> value.trim()
         "lowercase" -> value.lowercase()
         "uppercase" -> value.uppercase()
@@ -73,7 +81,14 @@ internal object Transforms {
         "regex-replace" -> {
             val pattern = spec.args["pattern"].orEmpty()
             val replacement = spec.args["replacement"].orEmpty()
-            if (pattern.isEmpty()) value else runCatching { Regex(pattern).replace(value, replacement) }.getOrDefault(value)
+            if (pattern.isEmpty()) {
+                value
+            } else {
+                runCatching {
+                    val regex = compiledRegexes[pattern] ?: Regex(pattern)
+                    regex.replace(value, replacement)
+                }.getOrDefault(value)
+            }
         }
         // Pull a substring out by regex: `pattern` (required), `group` (capture index, default 0 = whole
         // match), `which` ("first" default | "last"). No match → value passes through unchanged. E.g.
@@ -84,7 +99,8 @@ internal object Transforms {
                 value
             } else {
                 runCatching {
-                    val matches = Regex(pattern).findAll(value)
+                    val regex = compiledRegexes[pattern] ?: Regex(pattern)
+                    val matches = regex.findAll(value)
                     val match = if (spec.args["which"] == "last") matches.lastOrNull() else matches.firstOrNull()
                     val group = spec.args["group"]?.toIntOrNull() ?: 0
                     match?.groupValues?.getOrNull(group)?.takeIf { it.isNotEmpty() } ?: value

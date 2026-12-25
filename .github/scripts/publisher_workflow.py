@@ -256,6 +256,9 @@ def guarded_command(runtime, selected, metadata, record_sha256, env=None):
     # Construction is not native execution or authority. No credential is ever an argument.
     return [str(runtime.producer / "gradlew"), "--no-daemon", "--no-parallel", "--max-workers=1",
             "--no-build-cache", "--no-configuration-cache", "--console=plain", *darwinkit_args,
+            "-Pandroid.builder.sdkDownload=false",
+            "-Porg.gradle.java.installations.auto-download=false",
+            "-Pkotlin.compiler.execution.strategy=in-process",
             "-PkiraPublicationMode=promote-remote",
             "-PkiraPublicationSealSha256=" + selected["producer"]["seal_sha256"],
             "-PkiraPublisherRecordSha256=" + record_sha256, ":promoteKiraPublicationBytes"] + [part for task in producers for part in ("-x", task)]

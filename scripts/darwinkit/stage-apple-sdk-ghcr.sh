@@ -23,36 +23,32 @@ work=$(mktemp -d "${RUNNER_TEMP:?}/darwinkit-stage.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 install_pinned_oras() {
-  if command -v oras >/dev/null 2>&1; then
-    return 0
-  fi
   local dir=$1
   local version="1.4.0"
   local archive="oras_${version}_linux_amd64.tar.gz"
+  local ORAS_SHA256="d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1"
   mkdir -p "$dir"
   (
     cd "$dir"
-    trap 'rm -f "$archive" oras_checksums.txt' EXIT
+    trap 'rm -f "$archive"' EXIT
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
       --retry 3 --max-time 60 -o "$archive" \
       "https://github.com/oras-project/oras/releases/download/v${version}/${archive}"
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-      --retry 3 --max-time 60 -o oras_checksums.txt \
-      "https://github.com/oras-project/oras/releases/download/v${version}/oras_${version}_checksums.txt"
-    grep -E "[[:space:]]${archive}\$" oras_checksums.txt | sha256sum --check -
-    tar -xzf "$archive" oras
+    printf '%s  %s\n' "$ORAS_SHA256" "$archive" | sha256sum --check -
+    tar --no-same-owner --no-same-permissions -xzf "$archive" oras
   )
   export PATH="$dir:$PATH"
 }
 
 install_pinned_oras "$work/oras-tools"
+ORAS_BIN="$work/oras-tools/oras"
 
-printf '%s' "$DARWINKIT_GHCR_TOKEN" | oras login --registry-config "$work/registry.json" \
+printf '%s' "$DARWINKIT_GHCR_TOKEN" | "$ORAS_BIN" login --registry-config "$work/registry.json" \
   --username "${GITHUB_ACTOR:-x-access-token}" --password-stdin ghcr.io >/dev/null
 unset DARWINKIT_GHCR_TOKEN
 
 mkdir -p "$work/pulled"
-oras pull --registry-config "$work/registry.json" --output "$work/pulled" "$SDK_REF" >/dev/null
+"$ORAS_BIN" pull --registry-config "$work/registry.json" --output "$work/pulled" "$SDK_REF" >/dev/null
 rm -f -- "$work/registry.json"
 
 archive=$(find "$work/pulled" -type f \( -name '*.tar.zst' -o -name '*.tar.gz' -o -name '*.tar.xz' -o -name '*.tar' \) | head -n 1 || true)
@@ -65,9 +61,9 @@ out_dir="${RUNNER_TEMP}/darwinkit-xcode-extract"
 rm -rf -- "$out_dir"
 mkdir -p "$out_dir"
 if zstd -t "$archive" >/dev/null 2>&1; then
-  tar --zstd -xf "$archive" -C "$out_dir"
+  tar --zstd --no-same-owner --no-same-permissions -xf "$archive" -C "$out_dir"
 else
-  tar -xf "$archive" -C "$out_dir"
+  tar --no-same-owner --no-same-permissions -xf "$archive" -C "$out_dir"
 fi
 
 xcode_app=""

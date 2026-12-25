@@ -424,4 +424,192 @@ class DefaultSourceConfigValidatorTest {
             assertTrue(result.errors.any { it.contains(fn) && it.contains("invalid regex pattern") })
         }
     }
+
+    @Test
+    fun regex_pattern_length_cap_and_extract_group_validation_are_enforced() {
+        val exactCap = "a".repeat(DefaultSourceConfigValidator.MAX_REGEX_PATTERN_LENGTH)
+        val overCap = "a".repeat(DefaultSourceConfigValidator.MAX_REGEX_PATTERN_LENGTH + 1)
+
+        for (fn in listOf("regex-replace", "regex-extract")) {
+            val okDoc =
+                SourceConfigDocument(
+                    schemaVersion = 1,
+                    sources =
+                        listOf(
+                            genericSource(
+                                fields =
+                                    mapOf(
+                                        "item.title" to
+                                            FieldSpec(
+                                                selector = "h3",
+                                                transform = listOf(TransformSpec(fn = fn, args = mapOf("pattern" to exactCap))),
+                                            ),
+                                    ),
+                            ),
+                        ),
+                )
+            assertEquals(emptyList(), validator.validate(okDoc).errors, "exactCap fn=$fn")
+
+            val tooLongDoc =
+                SourceConfigDocument(
+                    schemaVersion = 1,
+                    sources =
+                        listOf(
+                            genericSource(
+                                fields =
+                                    mapOf(
+                                        "item.title" to
+                                            FieldSpec(
+                                                selector = "h3",
+                                                transform = listOf(TransformSpec(fn = fn, args = mapOf("pattern" to overCap))),
+                                            ),
+                                    ),
+                            ),
+                        ),
+                )
+            val result = validator.validate(tooLongDoc)
+            assertFalse(result.isValid, "overCap fn=$fn")
+            assertTrue(result.errors.any { it.contains("maximum length") }, "overCap fn=$fn")
+        }
+
+        for (validGroup in listOf("0", "1", "12")) {
+            val doc =
+                SourceConfigDocument(
+                    schemaVersion = 1,
+                    sources =
+                        listOf(
+                            genericSource(
+                                fields =
+                                    mapOf(
+                                        "item.title" to
+                                            FieldSpec(
+                                                selector = "h3",
+                                                transform =
+                                                    listOf(
+                                                        TransformSpec(
+                                                            fn = "regex-extract",
+                                                            args = mapOf("pattern" to "(\\d+)", "group" to validGroup),
+                                                        ),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                        ),
+                )
+            assertEquals(emptyList(), validator.validate(doc).errors, "validGroup=$validGroup")
+        }
+
+        for (badGroup in listOf("", "-1", "+1", "abc", "1.5", " 1 ")) {
+            val doc =
+                SourceConfigDocument(
+                    schemaVersion = 1,
+                    sources =
+                        listOf(
+                            genericSource(
+                                fields =
+                                    mapOf(
+                                        "item.title" to
+                                            FieldSpec(
+                                                selector = "h3",
+                                                transform =
+                                                    listOf(
+                                                        TransformSpec(
+                                                            fn = "regex-extract",
+                                                            args = mapOf("pattern" to "(\\d+)", "group" to badGroup),
+                                                        ),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                        ),
+                )
+            val result = validator.validate(doc)
+            assertFalse(result.isValid, "badGroup=$badGroup")
+            assertTrue(result.errors.any { it.contains("invalid group") }, "badGroup=$badGroup")
+        }
+    }
+
+    @Test
+    fun host_lists_enforce_strict_bare_host_and_trusted_origin_rules() {
+        val badSharedHosts =
+            listOf(
+                "host.test?q=1",
+                "host.test#frag",
+                "user@host.test",
+                "host.test\\evil",
+                "%68ost.test",
+                "host.test.",
+                ".host.test",
+                "host..test",
+                ".",
+                "..",
+                "127.1",
+                "0177.0.0.1",
+                "0x7f000001",
+                "2130706433",
+            )
+        for (bad in badSharedHosts) {
+            assertFalse(
+                validator.validate(SourceConfigDocument(1, sources = listOf(genericSource().copy(previousHosts = listOf(bad))))).isValid,
+                "previousHosts=$bad",
+            )
+            assertFalse(
+                validator.validate(SourceConfigDocument(1, sources = listOf(genericSource().copy(previousImageHosts = listOf(bad))))).isValid,
+                "previousImageHosts=$bad",
+            )
+            assertFalse(
+                validator.validate(SourceConfigDocument(1, sources = listOf(genericSource().copy(trustedHosts = listOf(bad))))).isValid,
+                "trustedHosts=$bad",
+            )
+        }
+
+        // trustedHosts additionally requires a valid CredentialOrigin (strict ASCII DNS or canonical IPv4).
+        for (nonCredentialHost in listOf("bücher.test", "foo_bar.test", "-leading.test")) {
+            assertFalse(
+                validator.validate(SourceConfigDocument(1, sources = listOf(genericSource().copy(trustedHosts = listOf(nonCredentialHost))))).isValid,
+                "trustedHosts=$nonCredentialHost",
+            )
+        }
+        assertEquals(
+            emptyList(),
+            validator.validate(
+                SourceConfigDocument(
+                    1,
+                    sources =
+                        listOf(
+                            genericSource().copy(
+                                previousHosts = listOf("old.example.test", "192.0.2.1"),
+                                previousImageHosts = listOf("old-img.example.test"),
+                                trustedHosts = listOf("cdn.example.test", "192.0.2.2"),
+                            ),
+                        ),
+                ),
+            ).errors,
+        )
+    }
+
+    @Test
+    fun static_headers_reject_forbidden_framing_and_routing_headers() {
+        val forbidden =
+            listOf(
+                "Host",
+                "Content-Length",
+                "Transfer-Encoding",
+                "Connection",
+                "Keep-Alive",
+                "Proxy-Connection",
+                "TE",
+                "Trailer",
+                "Upgrade",
+                "Expect",
+                "Set-Cookie",
+                "Proxy-Authorization",
+            )
+        for (name in forbidden) {
+            val doc = SourceConfigDocument(1, sources = listOf(genericSource().copy(headers = mapOf(name to "value"))))
+            val result = validator.validate(doc)
+            assertFalse(result.isValid, "name=$name")
+            assertTrue(result.errors.any { it.contains("headers:") && it.contains("forbidden") }, "name=$name")
+        }
+    }
 }

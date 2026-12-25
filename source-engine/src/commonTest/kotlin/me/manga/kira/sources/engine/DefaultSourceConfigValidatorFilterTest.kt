@@ -813,4 +813,83 @@ class DefaultSourceConfigValidatorFilterTest {
             "path-target filter",
         )
     }
+
+    @Test
+    fun path_target_rejects_unsafe_delimiters_and_allows_safe_delimiters() {
+        val pathEndpoints =
+            mapOf(
+                "home" to EndpointSpec(url = "{baseUrl}/h", listSelector = "div"),
+                "search" to EndpointSpec(url = "{baseUrl}/{genres_seg}?q={queryEncoded}", listSelector = "div"),
+            )
+        for (unsafe in listOf("/", "?", "#", "@", "\\", "%", " ", "\r\n", "\u0000")) {
+            val filter =
+                multiselect(defaults = listOf("action")).copy(
+                    request = FilterRequestSpec(target = "path", param = "genres_seg", encode = "csv", delimiter = unsafe),
+                )
+            assertRejected(
+                source(listOf(filter), endpoints = pathEndpoints),
+                "request.delimiter",
+                "unsafe URL characters",
+            )
+        }
+        for (safe in listOf(",", "-", "|")) {
+            val filter =
+                multiselect(defaults = listOf("action")).copy(
+                    request = FilterRequestSpec(target = "path", param = "genres_seg", encode = "csv", delimiter = safe),
+                )
+            assertEquals(emptyList(), errorsOf(source(listOf(filter), endpoints = pathEndpoints)), "safe=$safe")
+        }
+    }
+
+    @Test
+    fun header_filters_reject_framing_headers_and_invalid_static_values() {
+        val framingHeaders =
+            listOf(
+                "Host",
+                "Content-Length",
+                "Transfer-Encoding",
+                "Connection",
+                "Keep-Alive",
+                "Proxy-Connection",
+                "TE",
+                "Trailer",
+                "Upgrade",
+                "Expect",
+            )
+        for (headerName in framingHeaders) {
+            val filter = select(id = "hdr", request = FilterRequestSpec(target = "header", param = headerName))
+            assertRejected(source(listOf(filter)), "forbidden header names are not allowed for filters")
+        }
+
+        val badDefault =
+            FilterDefinition(
+                id = "hdr_default",
+                label = "H",
+                type = "text",
+                default = "ok\r\nX-Injected: 1",
+                request = FilterRequestSpec(target = "header", param = "X-Lang"),
+            )
+        val badOption =
+            select(
+                id = "hdr_opt",
+                options = listOf(FilterOptionSpec("en\nX-Bad: 1")),
+                request = FilterRequestSpec(target = "header", param = "X-Lang"),
+            )
+        val badToggle =
+            FilterDefinition(
+                id = "hdr_toggle",
+                label = "H",
+                type = "toggle",
+                default = "true",
+                request = FilterRequestSpec(target = "header", param = "X-Mode", trueValue = "on\u0085x"),
+            )
+        val badDelimiter =
+            multiselect(id = "hdr_delim", defaults = listOf("action")).copy(
+                request = FilterRequestSpec(target = "header", param = "X-Genres", encode = "csv", delimiter = "\t"),
+            )
+        for (bad in listOf(badDefault, badOption, badToggle, badDelimiter)) {
+            val errors = errorsOf(source(listOf(bad)))
+            assertTrue(errors.any { it.contains("printable ASCII") }, "id=${bad.id}: $errors")
+        }
+    }
 }

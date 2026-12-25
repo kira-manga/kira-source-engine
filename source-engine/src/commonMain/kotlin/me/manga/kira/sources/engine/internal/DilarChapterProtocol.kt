@@ -1,8 +1,10 @@
 package me.manga.kira.source.engine.internal
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -73,6 +75,12 @@ internal class DilarChapterProtocol(
             // Normalize only authenticated, supported ordinary assets. Configs cannot accidentally
             // extract unqualified scheme2/encrypted metadata or turn a withheld response into [] PASS.
             return SourceEngineResult.Success(SourceResponse(200, JsonObject(mapOf("pages" to pages)).toString()))
+        } catch (timeout: TimeoutCancellationException) {
+            if (currentCoroutineContext().isActive) {
+                return SourceEngineResult.Failure(SourceEngineError.Timeout)
+            } else {
+                throw timeout
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: HttpFailure) {

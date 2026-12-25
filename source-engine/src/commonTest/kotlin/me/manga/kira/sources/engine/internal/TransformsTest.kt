@@ -91,4 +91,24 @@ class TransformsTest {
         assertEquals("", Transforms.apply("", listOf(t("decimal")))) // blank passes through (then a later default fires)
         assertEquals("N/A", Transforms.apply("N/A", listOf(t("decimal")))) // non-numeric passes through
     }
+
+    @Test
+    fun precompiled_regex_map_is_honored_for_regex_replace_and_extract() {
+        val compiled = mapOf(
+            "[^0-9]" to Regex("[^0-9]"),
+            "Chapter (\\d+(?:\\.\\d+)?)" to Regex("Chapter (\\d+(?:\\.\\d+)?)"),
+        )
+        assertEquals(
+            "42",
+            Transforms.apply("Ch 42!", listOf(t("regex-replace", mapOf("pattern" to "[^0-9]", "replacement" to ""))), compiled),
+        )
+        assertEquals(
+            "7.5",
+            Transforms.apply(
+                "Chapter 7.5",
+                listOf(t("regex-extract", mapOf("pattern" to "Chapter (\\d+(?:\\.\\d+)?)", "group" to "1"))),
+                compiled,
+            ),
+        )
+    }
 }
