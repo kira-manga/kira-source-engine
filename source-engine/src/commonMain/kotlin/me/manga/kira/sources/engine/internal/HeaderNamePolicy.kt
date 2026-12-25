@@ -17,6 +17,10 @@ internal object HeaderNamePolicy {
                     char in HTTP_TOKEN_PUNCTUATION
             }
 
+    /** Printable ASCII + SP (`0x20..0x7E`) only; rejects controls `< 0x20`, DEL `0x7F`, C1 `0x80..0x9F`, and non-ASCII. */
+    fun isValidHeaderValue(value: String): Boolean =
+        value.all { char -> char.code in 0x20..0x7E }
+
     fun isForbidden(name: String): Boolean = name.lowercase() in FORBIDDEN_NAMES
 
     fun isSensitive(name: String): Boolean {

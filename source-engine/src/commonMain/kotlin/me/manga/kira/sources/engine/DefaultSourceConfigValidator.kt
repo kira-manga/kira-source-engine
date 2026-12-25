@@ -8,6 +8,7 @@ import me.manga.kira.source.contracts.model.IconSpec
 import me.manga.kira.source.contracts.model.SourceConfig
 import me.manga.kira.source.contracts.model.SourceConfigDocument
 import me.manga.kira.source.engine.internal.HeaderNamePolicy
+import me.manga.kira.source.engine.internal.HttpDestination
 import me.manga.kira.source.engine.internal.Templates
 
 /**
@@ -130,7 +131,13 @@ class DefaultSourceConfigValidator(
         if (source.api.isBlank()) errors += "a source has a blank api"
         if (!seenApis.add(source.api)) errors += "$tag duplicate api"
         if (source.language.isBlank()) errors += "$tag blank language"
-        if (!source.baseUrl.startsWith("http")) errors += "$tag baseUrl must be an absolute http(s) URL"
+        if (!isValidAbsoluteHttpUrl(source.baseUrl)) {
+            errors += "$tag baseUrl must be an absolute http(s) URL"
+        }
+        if (source.imageBase.isNotEmpty() && !isValidAbsoluteHttpUrl(source.imageBase)) {
+            errors += "$tag imageBase must be an absolute http(s) URL"
+        }
+        validateStaticHeaders(source, tag, errors)
 
         val isGeneric = source.engine == "generic"
         val isLegacy = source.engine == "legacy" || source.engine.startsWith("kotlin:")
@@ -193,7 +200,7 @@ class DefaultSourceConfigValidator(
         if (icon.resourceKey.isNotEmpty() && !icon.resourceKey.matches(ICON_RESOURCE_KEY)) {
             errors += "$tag icon resourceKey '${icon.resourceKey}' must match [a-z0-9_]{1,64}"
         }
-        if (icon.remoteUrl.isNotEmpty() && !icon.remoteUrl.startsWith("https://")) {
+        if (icon.remoteUrl.isNotEmpty() && !isValidAbsoluteHttpUrl(icon.remoteUrl, requireHttps = true)) {
             errors += "$tag icon remoteUrl must be an absolute https URL (no cleartext icons)"
         }
         if (icon.resourceKey.isEmpty() && icon.remoteUrl.isEmpty()) {
@@ -259,6 +266,15 @@ class DefaultSourceConfigValidator(
             for (transform in spec.transform) {
                 if (!strategies.hasTransform(transform.fn)) {
                     errors += "$tag field '$key' references unknown transform '${transform.fn}'"
+                } else if (transform.fn == "regex-replace" || transform.fn == "regex-extract") {
+                    val pattern = transform.args["pattern"].orEmpty()
+                    if (pattern.isNotEmpty()) {
+                        try {
+                            Regex(pattern)
+                        } catch (_: Exception) {
+                            errors += "$tag field '$key' transform '${transform.fn}' has an invalid regex pattern"
+                        }
+                    }
                 }
             }
             if (spec.dateStrategy.isNotEmpty() && !strategies.hasDateStrategy(spec.dateStrategy)) {
@@ -383,14 +399,25 @@ class DefaultSourceConfigValidator(
                     }
             }
         }
-        if (filter.required) {
-            val hasUsableDefault =
-                if (filter.type == "multiselect") filter.defaults.isNotEmpty() else filter.default.isNotBlank()
-            if (!hasUsableDefault) {
-                errors += "$ftag required: a required filter needs a usable default (the runtime must always satisfy it)"
-            }
+        if (filter.required && !hasUsableDefault(filter)) {
+            errors += "$ftag required: a required filter needs a usable default (the runtime must always satisfy it)"
         }
     }
+
+    private fun hasUsableDefault(filter: FilterDefinition): Boolean =
+        when (filter.type) {
+            "multiselect" -> filter.defaults.isNotEmpty()
+            "toggle" -> {
+                val defaultWire =
+                    when (filter.default) {
+                        "true" -> filter.request.trueValue
+                        "false" -> filter.request.falseValue
+                        else -> ""
+                    }
+                defaultWire.isNotEmpty()
+            }
+            else -> filter.default.isNotBlank()
+        }
 
     private fun validateFilterRequest(
         source: SourceConfig,
@@ -445,11 +472,13 @@ class DefaultSourceConfigValidator(
             }
         }
         if (request.target == "path") {
-            val guaranteed =
-                if (filter.type == "multiselect") filter.defaults.isNotEmpty() else filter.default.isNotBlank()
-            if (!guaranteed) {
+            if (!hasUsableDefault(filter)) {
                 errors += "$ftag request.target: a path-target filter must declare a non-empty default " +
                     "(a URL placeholder cannot be omitted)"
+            }
+            if (filter.visibleWhen.isNotEmpty()) {
+                errors += "$ftag visibleWhen: not allowed on a path-target filter " +
+                    "(a URL placeholder cannot be conditionally omitted)"
             }
         }
 
@@ -613,6 +642,30 @@ class DefaultSourceConfigValidator(
         for (host in hosts) {
             if (!isBareHost(host)) {
                 errors += "$tag $field entry '$host' must be a bare host (no scheme, path, or spaces)"
+            }
+        }
+    }
+
+    private fun isValidAbsoluteHttpUrl(
+        url: String,
+        requireHttps: Boolean = false,
+    ): Boolean {
+        if ('#' in url) return false
+        val destination = HttpDestination.parse(url) ?: return false
+        return !requireHttps || destination.scheme == "https"
+    }
+
+    private fun validateStaticHeaders(
+        source: SourceConfig,
+        tag: String,
+        errors: MutableList<String>,
+    ) {
+        for ((name, value) in source.headers) {
+            if (!HeaderNamePolicy.isHttpFieldName(name)) {
+                errors += "$tag headers: header name must be a non-empty ASCII HTTP token without whitespace"
+            }
+            if (!HeaderNamePolicy.isValidHeaderValue(value)) {
+                errors += "$tag headers: header value contains invalid control or non-ASCII characters"
             }
         }
     }

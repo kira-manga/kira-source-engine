@@ -261,9 +261,8 @@ def bootstrap_preflight(root, env):
     temp, _ = committed_bootstrap(root, env, source)
     for key in ("XTOOL_WORK", "DARWINKIT_KMP_INIT_SCRIPT", "KONAN_DATA_DIR", "KONAN_HOME", "KOTLIN_NATIVE_HOME"):
         require(key not in env, "Ambient native/DarwinKit override refused before preparation")
-    for name in ("darwinkit-kmp", "darwinkit-repo", "darwinkit-xcode-extract"):
-        path = temp / name
-        require(not path.exists() and not path.is_symlink(), "Prior DarwinKit staging cannot be reused")
+    for entry in temp.iterdir():
+        require(not entry.name.startswith("darwinkit-"), "Prior DarwinKit staging cannot be reused")
 
 
 def bootstrap_profile(root, env, source):

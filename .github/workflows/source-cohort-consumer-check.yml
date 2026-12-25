@@ -234,4 +234,8 @@ jobs:
         run: /usr/bin/python3 -B -E -s .github/scripts/source_cohort_consumer.py dispose
       - name: Always scrub temporary Apple SDK inputs
         if: ${{ always() }}
-        run: bash scripts/darwinkit/cleanup-apple-inputs.sh
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [[ -f control/scripts/darwinkit/cleanup-apple-inputs.sh ]]; then
+            bash control/scripts/darwinkit/cleanup-apple-inputs.sh
+          fi

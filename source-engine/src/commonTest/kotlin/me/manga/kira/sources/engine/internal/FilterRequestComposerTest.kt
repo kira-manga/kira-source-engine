@@ -149,7 +149,9 @@ class FilterRequestComposerTest {
                 selections("min_rating" to listOf("4.5"), "author" to listOf("oda")),
             )
         assertEquals(listOf("min_rating" to "4.5", "author" to "oda"), result.queryPairs)
-        assertEquals(emptyList(), composed(listOf(rating), selections("min_rating" to listOf("high"))).queryPairs)
+        for (invalid in listOf("high", "NaN", "Infinity", "-Infinity")) {
+            assertEquals(emptyList(), composed(listOf(rating), selections("min_rating" to listOf(invalid))).queryPairs)
+        }
     }
 
     @Test
@@ -276,6 +278,18 @@ class FilterRequestComposerTest {
         val fresh = FilterRequestComposer.appendQueryPairs("https://x.test/browse", listOf("orderby" to "latest"))
         assertEquals("https://x.test/browse?orderby=latest", fresh)
         assertEquals("https://x.test/plain", FilterRequestComposer.appendQueryPairs("https://x.test/plain", emptyList()))
+        assertEquals(
+            "https://x.test/browse?orderby=latest#results",
+            FilterRequestComposer.appendQueryPairs("https://x.test/browse#results", listOf("orderby" to "latest")),
+        )
+        assertEquals(
+            "https://x.test/s?q=a&orderby=latest#top",
+            FilterRequestComposer.appendQueryPairs("https://x.test/s?q=a#top", listOf("orderby" to "latest")),
+        )
+        assertEquals(
+            "https://x.test/browse?orderby=latest#frag?withQuestion",
+            FilterRequestComposer.appendQueryPairs("https://x.test/browse#frag?withQuestion", listOf("orderby" to "latest")),
+        )
     }
 
     @Test
@@ -319,11 +333,25 @@ class FilterRequestComposerTest {
                 "en\tevil",
                 "en\u001Fevil",
                 "en\u007Fevil",
+                "en\u0080evil",
+                "en\u0085evil",
+                "en\u009Fevil",
+                "en\u00E9evil",
             )
         for (bad in forbiddenValues) {
             val result = FilterRequestComposer.compose(listOf(textHeader), "search", selections("lang" to listOf(bad)))
             assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), result)
         }
+        val badHeaderName = textHeader.copy(request = FilterRequestSpec(target = "header", param = "X Bad"))
+        assertEquals(
+            SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+            FilterRequestComposer.compose(listOf(badHeaderName), "search", selections("lang" to listOf("en"))),
+        )
+        val badEmptyHeaderName = textHeader.copy(request = FilterRequestSpec(target = "header", param = "X\r\nBad", omitIfEmpty = false))
+        assertEquals(
+            SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+            FilterRequestComposer.compose(listOf(badEmptyHeaderName), "search", SourceFilterSelections()),
+        )
         // Printable ASCII (including ordinary spaces) remains allowed.
         val valid = composed(listOf(textHeader), selections("lang" to listOf("en-US, en;q=0.9")))
         assertEquals(mapOf("X-Lang" to "en-US, en;q=0.9"), valid.headerEntries)

@@ -437,6 +437,16 @@ class BootstrapAdmissionTests(OwnedFixture):
                     shutil.rmtree(target)
             p.bootstrap_preflight(self.repo, unprepared)
             snapshot.assert_called_with(self.repo, SHA, True)
+            stale_patch = self.temp / "darwinkit-kmp-patch-2.4.21"
+            stale_patch.mkdir()
+            with self.assertRaises(p.Refusal):
+                p.bootstrap_preflight(self.repo, unprepared)
+            stale_patch.rmdir()
+            stale_link = self.temp / "darwinkit-stale-link"
+            stale_link.symlink_to(self.temp / "nonexistent")
+            with self.assertRaises(p.Refusal):
+                p.bootstrap_preflight(self.repo, unprepared)
+            stale_link.unlink()
             for key in ("GRADLE_OPTS", "XTOOL_WORK", "DARWINKIT_KMP_INIT_SCRIPT", "KONAN_DATA_DIR", "KONAN_HOME", "KOTLIN_NATIVE_HOME"):
                 with self.subTest(key=key), self.assertRaises(p.Refusal):
                     p.bootstrap_preflight(self.repo, {**unprepared, key: ""})

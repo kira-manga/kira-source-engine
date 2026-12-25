@@ -740,4 +740,77 @@ class DefaultSourceConfigValidatorFilterTest {
             "expected a source→filters→id→field path, got:\n${errors.joinToString("\n")}",
         )
     }
+
+    @Test
+    fun required_or_path_toggle_must_have_non_empty_default_wire_value() {
+        val pathEndpoints =
+            mapOf(
+                "home" to EndpointSpec(url = "{baseUrl}/h", listSelector = "div"),
+                "search" to EndpointSpec(url = "{baseUrl}/{mode_seg}?q={queryEncoded}", listSelector = "div"),
+            )
+        // default="false" with empty falseValue produces empty wire value → rejected for required and path.
+        val requiredEmptyOff =
+            FilterDefinition(
+                id = "adult",
+                label = "Adult",
+                type = "toggle",
+                default = "false",
+                required = true,
+                request = FilterRequestSpec(target = "query", param = "adult", trueValue = "1", falseValue = ""),
+            )
+        assertRejected(source(listOf(requiredEmptyOff)), "required filter needs a usable default")
+
+        val requiredEmptyOn =
+            requiredEmptyOff.copy(
+                default = "true",
+                request = FilterRequestSpec(target = "query", param = "adult", trueValue = "", falseValue = "0"),
+            )
+        assertRejected(source(listOf(requiredEmptyOn)), "required filter needs a usable default")
+
+        val requiredValid =
+            requiredEmptyOff.copy(
+                request = FilterRequestSpec(target = "query", param = "adult", trueValue = "1", falseValue = "0"),
+            )
+        assertEquals(emptyList(), errorsOf(source(listOf(requiredValid))))
+
+        val pathEmptyOff =
+            FilterDefinition(
+                id = "mode",
+                label = "Mode",
+                type = "toggle",
+                default = "false",
+                request = FilterRequestSpec(target = "path", param = "mode_seg", trueValue = "on", falseValue = ""),
+            )
+        assertRejected(source(listOf(pathEmptyOff), endpoints = pathEndpoints), "must declare a non-empty default")
+
+        val pathValid =
+            pathEmptyOff.copy(
+                request = FilterRequestSpec(target = "path", param = "mode_seg", trueValue = "on", falseValue = "off"),
+            )
+        assertEquals(emptyList(), errorsOf(source(listOf(pathValid), endpoints = pathEndpoints)))
+    }
+
+    @Test
+    fun visibleWhen_is_forbidden_on_path_target_filters() {
+        val pathEndpoints =
+            mapOf(
+                "home" to EndpointSpec(url = "{baseUrl}/h", listSelector = "div"),
+                "search" to EndpointSpec(url = "{baseUrl}/{category}?q={queryEncoded}", listSelector = "div"),
+            )
+        val controller = select(id = "sort", default = "latest")
+        val conditionalPath =
+            FilterDefinition(
+                id = "category",
+                label = "Category",
+                type = "text",
+                default = "all",
+                request = FilterRequestSpec(target = "path", param = "category"),
+                visibleWhen = listOf(FilterConditionSpec(filter = "sort", anyOf = listOf("views"))),
+            )
+        assertRejected(
+            source(listOf(controller, conditionalPath), endpoints = pathEndpoints),
+            "visibleWhen",
+            "path-target filter",
+        )
+    }
 }

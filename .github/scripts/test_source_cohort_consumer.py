@@ -344,6 +344,15 @@ class SourceCohortConsumerTests(fixtures.OwnedFixture):
                     suite[0].set("name", "unrelatedTest[iosSimulatorArm64]")
                 self.assertFalse(self.xml_result("iosSimulatorArm64Test", name, suite)["valid"])
 
+    def test_apple_kn_stabilization_flags_match_ci(self):
+        expected = [
+            "-Pkotlin.native.disableCompilerDaemon=true",
+            "-Pkotlin.native.jvmArgs=-Xmx4g",
+            "-Pkotlin.native.cacheKind=none",
+            "-Pkotlin.native.binary.enableDebugTransparentStepping=false",
+        ]
+        self.assertEqual(caller.APPLE_KN_FLAGS, expected)
+
     def xml_result(self, task, name, suite, label="app"):
         root = self.root / ("xml-" + str(len(list(self.root.glob("xml-*")))))
         directory = "build/test-results/" + task

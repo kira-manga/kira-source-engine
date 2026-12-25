@@ -34,6 +34,7 @@ import me.manga.kira.source.engine.internal.DilarChapterProtocol
 import me.manga.kira.source.contracts.SourceSensitiveTransport
 import me.manga.kira.source.contracts.SourceSessionCryptography
 import me.manga.kira.source.engine.internal.FilterRequestComposer
+import me.manga.kira.source.engine.internal.HeaderNamePolicy
 import me.manga.kira.source.engine.internal.HttpDestination
 import me.manga.kira.source.engine.internal.ItemScope
 import me.manga.kira.source.engine.internal.JsonEscape
@@ -119,7 +120,7 @@ class GenericSourceEngine(
         val endpoint = config.endpoints["details"]
             ?: return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("endpoint:details"))
         val baseUrl = resolveEffectiveBaseUrl()
-        val base = runRequest(endpoint, vars(baseUrl = baseUrl, itemUrl = manga.url)) { resp ->
+        val base = runRequest(endpoint, vars(baseUrl = baseUrl, itemUrl = manga.url), requireItemId = true) { resp ->
             detailsFrom(manga, endpoint, resp.body, baseUrl)
         }
         // Some sources serve manga metadata and chapters through two distinct endpoints.
@@ -146,7 +147,7 @@ class GenericSourceEngine(
         val pageHeaders = requestHeaders()
         // Reuse the already-read headers for the HTTP request too — pages() opens a chapter on the hot
         // path, and a second requestHeaders() would re-read persistent storage.
-        val result = runRequest(endpoint, vars(baseUrl = baseUrl, itemUrl = manga.url, chapterUrl = chapter.url), precomputedHeaders = pageHeaders, encryptedReader = true) { resp ->
+        val result = runRequest(endpoint, vars(baseUrl = baseUrl, itemUrl = manga.url, chapterUrl = chapter.url), precomputedHeaders = pageHeaders, encryptedReader = true, requireItemId = true) { resp ->
                 // Parse the (large) page body once and read both the page list and the response root off it.
                 val parsed = Extractor.parse(resp.body, baseUrl, endpoint)
                 val scopes = parsed.listScopes()
@@ -158,7 +159,7 @@ class GenericSourceEngine(
                 // If the source exposes a per-page order field, sort numerically by it (generic, reusable):
                 // some APIs return page images out of array order (mirrors legacy `images.sortedBy { order }`).
                 val ordered = if (config.fields["page.order"] != null) {
-                    scopes.sortedBy { text(it, "page.order", baseUrl).toDoubleOrNull() ?: 0.0 }
+                    scopes.sortedBy { text(it, "page.order", baseUrl).toDoubleOrNull()?.takeIf { n -> n.isFinite() } ?: 0.0 }
                 } else {
                     scopes
                 }
@@ -251,6 +252,7 @@ class GenericSourceEngine(
         composed: ComposedFilters = ComposedFilters.EMPTY,
         precomputedHeaders: Map<String, String>? = null,
         encryptedReader: Boolean = false,
+        requireItemId: Boolean = false,
         extract: (SourceResponse) -> T,
     ): SourceEngineResult<T> {
         return withFailureBoundary {
@@ -265,6 +267,12 @@ class GenericSourceEngine(
             }
             if (requestTemplates.any { "chapterId" in Templates.references(it) } && vars["chapterId"].isNullOrEmpty()) {
                 return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("request:chapterId"))
+            }
+            val requiresId =
+                "id" in Templates.references(endpoint.url) ||
+                    (requireItemId && requestTemplates.any { "id" in Templates.references(it) })
+            if (requiresId && vars["id"].isNullOrEmpty()) {
+                return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("request:id"))
             }
             val url = FilterRequestComposer.appendQueryPairs(Templates.expand(endpoint.url, vars), composed.queryPairs)
             val headers = mergeHeadersCaseInsensitively(precomputedHeaders ?: requestHeaders(), composed.headerEntries)
@@ -314,13 +322,15 @@ class GenericSourceEngine(
             block()
         } catch (c: CancellationException) {
             throw c
+        } catch (_: InvalidHeaderException) {
+            SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         } catch (_: InvalidChapterOrderException) {
             SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         } catch (e: UnresolvedTemplateVarException) {
             // A required URL-template value was empty; reject the broken-but-plausible request.
             SourceEngineResult.Failure(SourceEngineError.Required("var:${e.field}:${e.varName}"))
-        } catch (t: Throwable) {
-            SourceEngineResult.Failure(classifyError(t))
+        } catch (e: Exception) {
+            SourceEngineResult.Failure(classifyError(e))
         }
 
     /** A transport executes one hop. Neither a prior hop nor finalUrl can authorize the next one. */
@@ -404,15 +414,23 @@ class GenericSourceEngine(
     ): Map<String, String> {
         val merged = LinkedHashMap<String, String>(base.size + overrides.size)
         for ((key, value) in base) {
+            if (!HeaderNamePolicy.isHttpFieldName(key) || !HeaderNamePolicy.isValidHeaderValue(value)) {
+                throw InvalidHeaderException()
+            }
             merged.keys.removeAll { it.equals(key, ignoreCase = true) }
             merged[key] = value
         }
         for ((key, value) in overrides) {
+            if (!HeaderNamePolicy.isHttpFieldName(key) || !HeaderNamePolicy.isValidHeaderValue(value)) {
+                throw InvalidHeaderException()
+            }
             merged.keys.removeAll { it.equals(key, ignoreCase = true) }
             merged[key] = value
         }
         return merged
     }
+
+    private class InvalidHeaderException : Exception()
 
     private fun methodOf(method: String): SourceHttpMethod = when (method.lowercase()) {
         "post-form", "post_form", "postform" -> SourceHttpMethod.POST_FORM
@@ -423,9 +441,15 @@ class GenericSourceEngine(
     private fun isCloudflareChallenge(response: SourceResponse): Boolean {
         if (response.status != 403 && response.status != 503) return false
         val body = response.body
-        return body.contains("Just a moment", ignoreCase = true) ||
-            body.contains("cf-chl", ignoreCase = true) ||
-            body.contains("Cloudflare", ignoreCase = true)
+        val hasChallengeMarker =
+            body.contains("Just a moment", ignoreCase = true) ||
+                body.contains("cf-chl", ignoreCase = true) ||
+                body.contains("challenge-platform", ignoreCase = true)
+        return if (response.status == 503) {
+            hasChallengeMarker
+        } else {
+            hasChallengeMarker || body.contains("Cloudflare", ignoreCase = true)
+        }
     }
 
     // --- mapping ----------------------------------------------------------------------------------
@@ -557,7 +581,7 @@ class GenericSourceEngine(
     ): SourceEngineResult<List<SourceChapter>> {
         if (endpoint.pageParam == "chapterId") return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         if (endpoint.pageParam.isEmpty()) {
-            return runRequest(endpoint, baseVars) { resp ->
+            return runRequest(endpoint, baseVars, requireItemId = true) { resp ->
                 chaptersFrom(Extractor.parse(resp.body, baseUrl, endpoint), baseUrl).orderedChapters()
             }
         }
@@ -567,7 +591,7 @@ class GenericSourceEngine(
         val safetyCap = 200
         while (page <= minOf(maxPage, safetyCap)) {
             val pageVars = baseVars + (endpoint.pageParam to page.toString())
-            val res = runRequest(endpoint, pageVars) { resp ->
+            val res = runRequest(endpoint, pageVars, requireItemId = true) { resp ->
                 // Parse each chapters page once; the chapter list and the pagination locator both read it.
                 val parsed = Extractor.parse(resp.body, baseUrl, endpoint)
                 val groups = parsed.listScopes()
@@ -740,7 +764,7 @@ class GenericSourceEngine(
      */
     private fun chosenRootDir(rootScope: ItemScope, endpoint: EndpointSpec): String {
         if (endpoint.rootDirs.isEmpty()) return ""
-        val paths = endpoint.root.split(',').map { it.trim() }
+        val paths = Extractor.coalescedPaths(endpoint.root)
         paths.forEachIndexed { i, p ->
             if (p.isNotEmpty() && rootScope.children(FieldSpec(listPath = p)).isNotEmpty()) {
                 return endpoint.rootDirs.getOrElse(i) { "" }
@@ -790,20 +814,48 @@ class GenericSourceEngine(
     }
 
     private fun ratingInt(value: String): Int? =
-        value.toIntOrNull() ?: value.toDoubleOrNull()?.toInt()
+        value.toIntOrNull() ?: value.toDoubleOrNull()?.takeIf { it.isFinite() }?.toInt()
 
-    private fun absolutize(value: String, base: String): String = when {
-        value.isEmpty() -> value
-        value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true) -> value
-        value.startsWith("//") -> "https:$value"
-        value.startsWith("/") -> base.trimEnd('/') + value
-        else -> "${base.trimEnd('/')}/$value"
+    private fun absolutize(value: String, base: String): String {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        if (trimmed.startsWith("//")) return "https:$trimmed"
+        val beforeBoundary = trimmed.substringBefore('/').substringBefore('?').substringBefore('#')
+        val colon = beforeBoundary.indexOf(':')
+        if (colon >= 0) {
+            val candidateScheme = beforeBoundary.substring(0, colon)
+            if (candidateScheme.isNotEmpty() &&
+                candidateScheme.first().let { it in 'a'..'z' || it in 'A'..'Z' } &&
+                candidateScheme.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "+-." }
+            ) {
+                return ""
+            }
+        }
+        return if (trimmed.startsWith("/")) {
+            originOf(base) + trimmed
+        } else {
+            "${base.trim().trimEnd('/')}/$trimmed"
+        }
+    }
+
+    private fun originOf(base: String): String {
+        val trimmedBase = base.trim().trimEnd('/')
+        val schemeEnd = trimmedBase.indexOf("://")
+        if (schemeEnd < 0) return trimmedBase
+        val authorityStart = schemeEnd + 3
+        val pathStart = trimmedBase.indexOfAny(charArrayOf('/', '?', '#'), startIndex = authorityStart)
+        return if (pathStart < 0) trimmedBase else trimmedBase.substring(0, pathStart)
     }
 
     private fun extractItemId(itemUrl: String): String {
         val parsed = HttpDestination.parse(itemUrl)
         if (parsed != null) return parsed.lastPathSegment().orEmpty()
-        return itemUrl.substringBefore('#').substringBefore('?').trimEnd('/').substringAfterLast('/')
+        if (itemUrl.contains("://")) return ""
+        val segment = itemUrl.substringBefore('#').substringBefore('?').trimEnd('/').substringAfterLast('/')
+        return segment.takeIf { it.isNotEmpty() && it != "." && it != ".." }.orEmpty()
     }
 
     private fun vars(

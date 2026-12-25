@@ -351,4 +351,77 @@ class DefaultSourceConfigValidatorTest {
         assertFalse(result.isValid)
         assertTrue(result.errors.any { it.contains("icon block is present but empty") })
     }
+
+    @Test
+    fun malformed_baseUrl_imageBase_and_icon_remoteUrl_are_rejected() {
+        val badUrls =
+            listOf(
+                "https://x.test#frag",
+                "https://user@x.test",
+                "https://x.test\n",
+                "https://x.test/\u0085",
+                "httpsx://x.test",
+                "https://",
+                "ftp://x.test",
+            )
+        for (bad in badUrls) {
+            val badBase = validator.validate(SourceConfigDocument(1, sources = listOf(genericSource().copy(baseUrl = bad))))
+            assertFalse(badBase.isValid, "baseUrl=$bad")
+            assertTrue(badBase.errors.any { it.contains("baseUrl") }, "baseUrl=$bad")
+
+            val badImageBase = validator.validate(SourceConfigDocument(1, sources = listOf(genericSource().copy(imageBase = bad))))
+            assertFalse(badImageBase.isValid, "imageBase=$bad")
+            assertTrue(badImageBase.errors.any { it.contains("imageBase") }, "imageBase=$bad")
+
+            val badIcon = validator.validate(SourceConfigDocument(1, sources = listOf(genericSource().copy(icon = IconSpec(remoteUrl = bad)))))
+            assertFalse(badIcon.isValid, "icon=$bad")
+            assertTrue(badIcon.errors.any { it.contains("remoteUrl") }, "icon=$bad")
+        }
+    }
+
+    @Test
+    fun static_headers_reject_invalid_names_and_control_or_non_ascii_values() {
+        val badNames = listOf("", "X Bad", "X:Bad", "X\r\nBad", "X-Lang\u00E9")
+        for (name in badNames) {
+            val doc = SourceConfigDocument(1, sources = listOf(genericSource().copy(headers = mapOf(name to "ok"))))
+            val result = validator.validate(doc)
+            assertFalse(result.isValid, "name=$name")
+            assertTrue(result.errors.any { it.contains("headers:") && it.contains("header name") })
+        }
+
+        val badValues = listOf("ok\r\nX-Injected: 1", "ok\n", "ok\t", "ok\u0000", "ok\u007F", "ok\u0085", "ok\u00E9")
+        for (value in badValues) {
+            val doc = SourceConfigDocument(1, sources = listOf(genericSource().copy(headers = mapOf("X-Header" to value))))
+            val result = validator.validate(doc)
+            assertFalse(result.isValid, "value=$value")
+            assertTrue(result.errors.any { it.contains("headers:") && it.contains("header value") })
+            assertFalse(result.errors.any { it.contains(value) }, "must not echo header value")
+        }
+    }
+
+    @Test
+    fun invalid_regex_patterns_in_transforms_are_rejected() {
+        for (fn in listOf("regex-replace", "regex-extract")) {
+            val doc =
+                SourceConfigDocument(
+                    schemaVersion = 1,
+                    sources =
+                        listOf(
+                            genericSource(
+                                fields =
+                                    mapOf(
+                                        "item.title" to
+                                            FieldSpec(
+                                                selector = "h3",
+                                                transform = listOf(TransformSpec(fn = fn, args = mapOf("pattern" to "[unclosed"))),
+                                            ),
+                                    ),
+                            ),
+                        ),
+                )
+            val result = validator.validate(doc)
+            assertFalse(result.isValid, "fn=$fn")
+            assertTrue(result.errors.any { it.contains(fn) && it.contains("invalid regex pattern") })
+        }
+    }
 }

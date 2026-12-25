@@ -404,6 +404,10 @@ jobs:
             "-Pkotlin.native.home=$XTOOL_WORK/kn" \
             '-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8' \
             -Pkotlin.compiler.execution.strategy=in-process \
+            -Pkotlin.native.disableCompilerDaemon=true \
+            -Pkotlin.native.jvmArgs=-Xmx4g \
+            -Pkotlin.native.cacheKind=none \
+            -Pkotlin.native.binary.enableDebugTransparentStepping=false \
             -PkiraPublicationMode=export :exportKiraPublicationBytes \
             2>&1 | tee "$KIRA_CI_ROOT/diagnostics/export.log"
 

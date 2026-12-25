@@ -23,7 +23,7 @@ object SourceConfigParser {
     private inline fun <T> decode(block: () -> T): SourceEngineResult<T> =
         try {
             SourceEngineResult.Success(block())
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         }
 }
