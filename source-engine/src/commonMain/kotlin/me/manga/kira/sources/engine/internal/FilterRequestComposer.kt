@@ -52,19 +52,14 @@ internal object FilterRequestComposer {
 
         // Logical values (option values / "true"|"false" / free text) for EVERY declared filter —
         // visibility conditions reference logical values, never wire encodings.
-        val logical = LinkedHashMap<String, List<String>>()
-        for (filter in filters) logical[filter.id] = logicalValueOf(filter, selections)
-        // Include/exclude pairs: a value on both sides is dropped from the exclude side.
+        val byId = LinkedHashMap<String, FilterDefinition>(filters.size)
+        val rawLogical = LinkedHashMap<String, List<String>>(filters.size)
         for (filter in filters) {
-            val includeId = filter.excludeOf.takeIf { it.isNotBlank() } ?: continue
-            val included = logical[includeId].orEmpty().toSet()
-            logical[filter.id] = logical[filter.id].orEmpty().filterNot { it in included }
+            byId[filter.id] = filter
+            rawLogical[filter.id] = logicalValueOf(filter, selections)
         }
 
-        fun isVisible(filter: FilterDefinition): Boolean =
-            filter.visibleWhen.all { condition ->
-                logical[condition.filter].orEmpty().any { it in condition.anyOf }
-            }
+        val evaluator = VisibilityEvaluator(byId, rawLogical)
 
         val queryPairs = mutableListOf<Pair<String, String>>()
         val formEntries = mutableListOf<Pair<String, String>>()
@@ -72,9 +67,14 @@ internal object FilterRequestComposer {
         val templateVars = LinkedHashMap<String, String>()
 
         for (filter in applicable) {
-            if (!isVisible(filter)) continue
-            val values = wireValueOf(filter, logical[filter.id].orEmpty())
             val request = filter.request
+            if (!evaluator.isVisible(filter.id)) {
+                if (request.target == "body-json") {
+                    templateVars[request.param] = if (request.encode == "json-array") "[]" else ""
+                }
+                continue
+            }
+            val values = wireValueOf(filter, evaluator.effectiveLogical(filter.id))
 
             if (values.isEmpty()) {
                 if (filter.required) {
@@ -86,7 +86,10 @@ internal object FilterRequestComposer {
                     "path" -> templateVars[request.param] = ""
                     "body-json" -> templateVars[request.param] = if (request.encode == "json-array") "[]" else ""
                     "header" -> if (!request.omitIfEmpty) {
-                        if (!HeaderNamePolicy.isHttpFieldName(request.param)) {
+                        if (!HeaderNamePolicy.isHttpFieldName(request.param) ||
+                            HeaderNamePolicy.isForbidden(request.param) ||
+                            HeaderNamePolicy.isSensitive(request.param)
+                        ) {
                             return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
                         }
                         putHeader(headerEntries, request.param, "")
@@ -100,14 +103,32 @@ internal object FilterRequestComposer {
                 "query", "form" -> addPairs(filter, values, queryPairs, formEntries)
                 "header" -> {
                     val headerValue = headerValueOf(request, values)
-                    if (!HeaderNamePolicy.isHttpFieldName(request.param) || !HeaderNamePolicy.isValidHeaderValue(headerValue)) {
+                    if (!HeaderNamePolicy.isHttpFieldName(request.param) ||
+                        HeaderNamePolicy.isForbidden(request.param) ||
+                        HeaderNamePolicy.isSensitive(request.param) ||
+                        !HeaderNamePolicy.isValidHeaderValue(headerValue)
+                    ) {
                         return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
                     }
                     putHeader(headerEntries, request.param, headerValue)
                 }
-                "path" ->
-                    templateVars[request.param] =
-                        values.joinToString(request.delimiter) { UrlEncode.encode(it) }
+                "path" -> {
+                    val selectedValues = if (request.encode == "csv") values else listOf(values.first())
+                    if (selectedValues.any { it == "." || it == ".." }) {
+                        return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+                    }
+                    if (request.encode == "csv" && !isSafePathDelimiter(request.delimiter)) {
+                        return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+                    }
+                    val encodedDelimiter =
+                        if (request.encode == "csv") encodePathDelimiter(request.delimiter) else ""
+                    val encodedSegment =
+                        selectedValues.joinToString(encodedDelimiter) { UrlEncode.encode(it) }
+                    if (encodedSegment == "." || encodedSegment == "..") {
+                        return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+                    }
+                    templateVars[request.param] = encodedSegment
+                }
                 "body-json" ->
                     templateVars[request.param] =
                         if (request.encode == "json-array") {
@@ -221,5 +242,77 @@ internal object FilterRequestComposer {
         if (raw.isEmpty()) return emptyList()
         val indexByValue = filter.options.withIndex().associate { (index, option) -> option.value to index }
         return raw.filter { it in indexByValue }.distinct().sortedBy { indexByValue.getValue(it) }
+    }
+
+    internal fun isSafePathDelimiter(delimiter: String): Boolean =
+        delimiter.none { char ->
+            char in "/?#@\\%" || char.isWhitespace() || char.code <= 0x20 || char.code in 0x7F..0x9F
+        }
+
+    private const val PATH_SAFE_DELIMITER_CHARS =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:"
+
+    private fun encodePathDelimiter(delimiter: String): String =
+        buildString(delimiter.length) {
+            for (char in delimiter) {
+                if (char in PATH_SAFE_DELIMITER_CHARS) {
+                    append(char)
+                } else {
+                    append(UrlEncode.encode(char.toString()))
+                }
+            }
+        }
+
+    /** Transitive, memoized, cycle-safe visibility and visibility-gated excludeOf evaluation. */
+    private class VisibilityEvaluator(
+        private val byId: Map<String, FilterDefinition>,
+        private val rawLogical: Map<String, List<String>>,
+    ) {
+        private val visibleMemo = HashMap<String, Boolean>(byId.size)
+        private val visitingVisibility = HashSet<String>()
+        private val effectiveLogicalMemo = HashMap<String, List<String>>(byId.size)
+        private val visitingLogical = HashSet<String>()
+
+        fun effectiveLogical(id: String): List<String> {
+            effectiveLogicalMemo[id]?.let { return it }
+            if (!visitingLogical.add(id)) return emptyList()
+            try {
+                val filter = byId[id]
+                val base = rawLogical[id].orEmpty()
+                val result = if (filter == null || filter.excludeOf.isBlank()) {
+                    base
+                } else {
+                    val includeId = filter.excludeOf
+                    if (isVisible(includeId)) {
+                        val included = effectiveLogical(includeId).toSet()
+                        base.filterNot { it in included }
+                    } else {
+                        base
+                    }
+                }
+                if (visitingVisibility.isEmpty()) {
+                    effectiveLogicalMemo[id] = result
+                }
+                return result
+            } finally {
+                visitingLogical.remove(id)
+            }
+        }
+
+        fun isVisible(id: String): Boolean {
+            visibleMemo[id]?.let { return it }
+            val filter = byId[id] ?: return false
+            if (!visitingVisibility.add(id)) return false
+            try {
+                val visible = filter.visibleWhen.all { condition ->
+                    isVisible(condition.filter) &&
+                        effectiveLogical(condition.filter).any { it in condition.anyOf }
+                }
+                visibleMemo[id] = visible
+                return visible
+            } finally {
+                visitingVisibility.remove(id)
+            }
+        }
     }
 }

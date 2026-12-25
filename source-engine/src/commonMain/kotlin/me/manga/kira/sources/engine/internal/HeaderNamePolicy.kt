@@ -2,7 +2,21 @@ package me.manga.kira.source.engine.internal
 
 /** Name-only policy for header filters; Backend static-header value policy remains separate. */
 internal object HeaderNamePolicy {
-    private val FORBIDDEN_NAMES = setOf("cookie", "set-cookie", "proxy-authorization")
+    private val FORBIDDEN_REQUEST_NAMES = setOf(
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+        "expect",
+        "set-cookie",
+        "proxy-authorization",
+    )
+    private val FORBIDDEN_NAMES = FORBIDDEN_REQUEST_NAMES + "cookie"
     private val SENSITIVE_NAMES = setOf("authorization", "x-api-key", "api-key", "x-auth-token")
     private val SENSITIVE_SUBSTRINGS = listOf("token", "secret", "password")
     private const val HTTP_TOKEN_PUNCTUATION = "!#\$%&'*+-.^_`|~"
@@ -20,6 +34,9 @@ internal object HeaderNamePolicy {
     /** Printable ASCII + SP (`0x20..0x7E`) only; rejects controls `< 0x20`, DEL `0x7F`, C1 `0x80..0x9F`, and non-ASCII. */
     fun isValidHeaderValue(value: String): Boolean =
         value.all { char -> char.code in 0x20..0x7E }
+
+    /** Framing, routing, and response-only headers that must never be injected into outgoing requests. */
+    fun isForbiddenRequestHeader(name: String): Boolean = name.lowercase() in FORBIDDEN_REQUEST_NAMES
 
     fun isForbidden(name: String): Boolean = name.lowercase() in FORBIDDEN_NAMES
 

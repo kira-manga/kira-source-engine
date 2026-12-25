@@ -401,4 +401,225 @@ class FilterRequestComposerTest {
         val result = composed(listOf(first, second))
         assertEquals(mapOf("x-lang" to "ar"), result.headerEntries)
     }
+
+    @Test
+    fun transitive_visibleWhen_and_cycles_are_evaluated_safely() {
+        val a =
+            FilterDefinition(
+                id = "a",
+                label = "A",
+                type = "toggle",
+                default = "false",
+                request = FilterRequestSpec(target = "query", param = "a", trueValue = "1"),
+            )
+        val b =
+            selectFilter("b", default = "x", visibleWhen = listOf(FilterConditionSpec("a", listOf("true"))))
+        val c =
+            selectFilter("c", default = "y", visibleWhen = listOf(FilterConditionSpec("b", listOf("x"))))
+
+        // When A is off, B is hidden (despite default "x"), so C MUST also be hidden.
+        assertEquals(emptyList(), composed(listOf(a, b, c)).queryPairs)
+        // When A is on, B and C both become visible.
+        assertEquals(
+            listOf("a" to "1", "b" to "x", "c" to "y"),
+            composed(listOf(a, b, c), selections("a" to listOf("true"))).queryPairs,
+        )
+
+        // Unvalidated visibility cycles terminate safely with both filters hidden.
+        val cycleA = selectFilter("ca", default = "x", visibleWhen = listOf(FilterConditionSpec("cb", listOf("y"))))
+        val cycleB = selectFilter("cb", default = "y", visibleWhen = listOf(FilterConditionSpec("ca", listOf("x"))))
+        assertEquals(emptyList(), composed(listOf(cycleA, cycleB)).queryPairs)
+    }
+
+    @Test
+    fun excludeOf_only_subtracts_when_include_counterpart_is_visible() {
+        val mode =
+            FilterDefinition(
+                id = "mode",
+                label = "Mode",
+                type = "toggle",
+                default = "false",
+                request = FilterRequestSpec(target = "query", param = "mode", trueValue = "1"),
+            )
+        val include =
+            genres("csv", defaults = listOf("action")).copy(
+                visibleWhen = listOf(FilterConditionSpec("mode", listOf("true"))),
+            )
+        val exclude = genres("csv", id = "excluded_genres", param = "exclude", excludeOf = "genres")
+
+        // Include is hidden -> its default "action" does NOT strip "action" from exclude.
+        val hiddenResult =
+            composed(
+                listOf(mode, include, exclude),
+                selections("excluded_genres" to listOf("action", "drama")),
+            )
+        assertEquals(listOf("exclude" to "action,drama"), hiddenResult.queryPairs)
+
+        // Include is visible -> "action" is stripped from exclude.
+        val visibleResult =
+            composed(
+                listOf(mode, include, exclude),
+                selections("mode" to listOf("true"), "excluded_genres" to listOf("action", "drama")),
+            )
+        assertEquals(listOf("mode" to "1", "genre" to "action", "exclude" to "drama"), visibleResult.queryPairs)
+    }
+
+    @Test
+    fun hidden_body_json_filters_populate_deterministic_empty_placeholders() {
+        val mode =
+            FilterDefinition(
+                id = "mode",
+                label = "Mode",
+                type = "toggle",
+                default = "false",
+                request = FilterRequestSpec(target = "query", param = "mode", trueValue = "1"),
+            )
+        val hiddenArray =
+            genres("json-array", defaults = listOf("action")).copy(
+                request = FilterRequestSpec(target = "body-json", param = "genres_json", encode = "json-array"),
+                visibleWhen = listOf(FilterConditionSpec("mode", listOf("true"))),
+            )
+        val hiddenScalar =
+            FilterDefinition(
+                id = "author",
+                label = "Author",
+                type = "text",
+                default = "oda",
+                request = FilterRequestSpec(target = "body-json", param = "author_json", encode = "single"),
+                visibleWhen = listOf(FilterConditionSpec("mode", listOf("true"))),
+            )
+        val result = composed(listOf(mode, hiddenArray, hiddenScalar))
+        assertEquals("[]", result.templateVars["genres_json"])
+        assertEquals("", result.templateVars["author_json"])
+    }
+
+    @Test
+    fun path_target_rejects_dot_segments_unsafe_delimiters_encodes_non_pchar_delimiter_and_honors_single() {
+        val textPath =
+            FilterDefinition(
+                id = "seg",
+                label = "Segment",
+                type = "text",
+                default = "all",
+                request = FilterRequestSpec(target = "path", param = "seg"),
+            )
+        for (dot in listOf(".", "..")) {
+            assertEquals(
+                SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+                FilterRequestComposer.compose(listOf(textPath), "search", selections("seg" to listOf(dot))),
+            )
+        }
+
+        val csvPathDot =
+            FilterDefinition(
+                id = "tags",
+                label = "Tags",
+                type = "multiselect",
+                options = listOf(FilterOptionSpec("action"), FilterOptionSpec("..")),
+                defaults = listOf("action", ".."),
+                request = FilterRequestSpec(target = "path", param = "tags_seg", encode = "csv"),
+            )
+        assertEquals(
+            SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+            FilterRequestComposer.compose(listOf(csvPathDot), "search", SourceFilterSelections()),
+        )
+
+        // Unsafe delimiters fail closed even on unvalidated configs.
+        for (badDelimiter in listOf("/", "?", "#", "@", "\\", "%", " ", "\n")) {
+            val badPath =
+                genres("csv", defaults = listOf("action", "drama")).copy(
+                    request = FilterRequestSpec(target = "path", param = "g_seg", encode = "csv", delimiter = badDelimiter),
+                )
+            assertEquals(
+                SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+                FilterRequestComposer.compose(listOf(badPath), "search", SourceFilterSelections()),
+                "delimiter=$badDelimiter",
+            )
+        }
+
+        // Safe non-pchar delimiter like '|' is percent-encoded; ',' stays literal.
+        val pipedPath =
+            genres("csv", defaults = listOf("action", "drama")).copy(
+                request = FilterRequestSpec(target = "path", param = "g_seg", encode = "csv", delimiter = "|"),
+            )
+        assertEquals("action%7Cdrama", composed(listOf(pipedPath)).templateVars["g_seg"])
+
+        val commaPath =
+            genres("csv", defaults = listOf("action", "drama")).copy(
+                request = FilterRequestSpec(target = "path", param = "g_seg", encode = "csv", delimiter = ","),
+            )
+        assertEquals("action,drama", composed(listOf(commaPath)).templateVars["g_seg"])
+
+        // Multiselect with encode="single" emits only the first selected option.
+        val singleMultiPath =
+            genres("single", defaults = listOf("action", "drama")).copy(
+                request = FilterRequestSpec(target = "path", param = "g_seg", encode = "single"),
+            )
+        assertEquals("action", composed(listOf(singleMultiPath)).templateVars["g_seg"])
+    }
+
+    @Test
+    fun header_target_runtime_rejects_forbidden_and_sensitive_header_names() {
+        val blockedNames =
+            listOf(
+                "Cookie",
+                "Set-Cookie",
+                "Proxy-Authorization",
+                "Host",
+                "Content-Length",
+                "Transfer-Encoding",
+                "Connection",
+                "Keep-Alive",
+                "Proxy-Connection",
+                "TE",
+                "Trailer",
+                "Upgrade",
+                "Expect",
+                "Authorization",
+                "X-Api-Key",
+                "Api-Key",
+                "X-Auth-Token",
+                "X-Client-Secret",
+                "X-User-Password",
+            )
+        for (name in blockedNames) {
+            val nonEmpty =
+                FilterDefinition(
+                    id = "h",
+                    label = "H",
+                    type = "text",
+                    default = "value",
+                    request = FilterRequestSpec(target = "header", param = name),
+                )
+            assertEquals(
+                SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+                FilterRequestComposer.compose(listOf(nonEmpty), "search", SourceFilterSelections()),
+                "nonEmpty name=$name",
+            )
+            val emptyExplicit =
+                nonEmpty.copy(
+                    default = "",
+                    request = FilterRequestSpec(target = "header", param = name, omitIfEmpty = false),
+                )
+            assertEquals(
+                SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+                FilterRequestComposer.compose(listOf(emptyExplicit), "search", SourceFilterSelections()),
+                "emptyExplicit name=$name",
+            )
+        }
+    }
+
+    private fun selectFilter(
+        id: String,
+        default: String,
+        visibleWhen: List<FilterConditionSpec>,
+    ) = FilterDefinition(
+        id = id,
+        label = id,
+        type = "select",
+        options = listOf(FilterOptionSpec(default)),
+        default = default,
+        request = FilterRequestSpec(target = "query", param = id),
+        visibleWhen = visibleWhen,
+    )
 }

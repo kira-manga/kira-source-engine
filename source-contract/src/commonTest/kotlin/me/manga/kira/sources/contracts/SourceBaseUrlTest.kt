@@ -55,10 +55,45 @@ class SourceBaseUrlTest {
             "https://example.com/\u007F",
             "https://example.com/\u0085",
             "https://example.com/\u009F",
+            "https://example.com/\"quote\"",
+            "https://example.com/<tag>",
+            "https://example.com/a^b",
+            "https://example.com/a`b",
+            "https://example.com/{id}",
+            "https://example.com/a|b",
+            "https://example.com/%",
+            "https://example.com/%2",
+            "https://example.com/%GG",
+            "https://example.com/a#b#c",
+            "https://.",
+            "https://..",
+            "https://.example.com",
+            "https://example..com",
+            "https://example.com.",
+            "https://${"a".repeat(64)}.test",
+            "https://${List(4) { "a".repeat(63) }.joinToString(".")}",
+            "https://127.1",
+            "https://2130706433",
+            "https://0177.0.0.1",
+            "https://127.00.0.1",
+            "https://0x7f000001",
+            "https://0x7f.0.0.1",
+            "https://127.0.0.0x1",
+            "https://256.0.0.1",
+            "https://example.123",
         )
         for (url in invalid) {
             assertNull(sourceBaseUrlHost(url), "Expected null for $url")
             assertFalse(isValidSourceBaseUrl(url), "Expected invalid for $url")
         }
+    }
+
+    @Test
+    fun baseUrlValidationRejectsQueryAndFragmentWhileHostExtractionStillParsesThem() {
+        assertEquals("example.com", sourceBaseUrlHost("https://example.com/api?v=1"))
+        assertEquals("example.com", sourceBaseUrlHost("https://example.com/api#section"))
+        assertFalse(isValidSourceBaseUrl("https://example.com/api?v=1"))
+        assertFalse(isValidSourceBaseUrl("https://example.com/api#section"))
+        assertTrue(isValidSourceBaseUrl("https://example.com/api/a%20b"))
     }
 }

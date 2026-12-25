@@ -7,6 +7,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import me.manga.kira.source.contracts.model.EndpointSpec
 import me.manga.kira.source.contracts.model.FieldSpec
 
@@ -46,10 +47,16 @@ internal class JsonItemScope(private val node: kotlinx.serialization.json.JsonEl
     override fun raw(locator: String): String? = JsonPath.string(node, locator)
 
     override fun children(spec: FieldSpec): List<ItemScope> =
-        JsonPath.resolve(node, spec.listPath.ifEmpty { spec.path })
-            .flatMap { if (it is JsonArray) it.toList() else listOf(it) }
-            .map { JsonItemScope(it) }
+        JsonPath.resolve(node, spec.listPath.ifEmpty { spec.path }).toJsonItemScopes()
 }
+
+private fun List<JsonElement>.toJsonItemScopes(): List<ItemScope> =
+    flatMap { if (it is JsonArray) it.toList() else listOf(it) }
+        .filterNot { it is JsonNull }
+        .map { JsonItemScope(it) }
+
+internal class MissingScriptIslandException(scriptId: String) :
+    Exception("script island #$scriptId not found")
 
 /** An HTML element scope. Field locators are [FieldSpec.selector]; list locators are [FieldSpec.listSelector]. */
 internal class HtmlItemScope(private val element: Element) : ItemScope {
@@ -57,12 +64,15 @@ internal class HtmlItemScope(private val element: Element) : ItemScope {
         val target = if (spec.selector.isEmpty()) element else element.selectFirst(spec.selector)
         val primary = attrOf(target, spec.attr)
         if (!primary.isNullOrEmpty()) return primary
+        for (attr in spec.lazyAttrChain) {
+            attrOf(target, attr)?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
         for (sel in spec.fallbackSelectors) {
             val el = element.selectFirst(sel) ?: continue
             attrOf(el, spec.attr)?.takeIf { it.isNotEmpty() }?.let { return it }
-        }
-        for (attr in spec.lazyAttrChain) {
-            attrOf(target, attr)?.takeIf { it.isNotEmpty() }?.let { return it }
+            for (attr in spec.lazyAttrChain) {
+                attrOf(el, attr)?.takeIf { it.isNotEmpty() }?.let { return it }
+            }
         }
         return primary
     }
@@ -144,7 +154,7 @@ internal object Extractor {
         val el = Ksoup.parse(body).selectFirst("script#$id")
         return el?.data()?.takeIf { it.isNotBlank() }
             ?: el?.html()?.takeIf { it.isNotBlank() }
-            ?: throw IllegalStateException("script island #$id not found")
+            ?: throw MissingScriptIslandException(id)
     }
 
     /**
@@ -165,9 +175,7 @@ internal object Extractor {
         // wins (coalesce) — e.g. DilarV2 page images live in `webp_pages` when present, else `pages`.
         val candidates = coalescedPaths(rootPath)
         for (candidate in candidates) {
-            val scopes = JsonPath.resolve(doc, candidate)
-                .flatMap { if (it is JsonArray) it.toList() else listOf(it) }
-                .map { JsonItemScope(it) }
+            val scopes = JsonPath.resolve(doc, candidate).toJsonItemScopes()
             if (scopes.isNotEmpty()) return scopes
         }
         return emptyList()

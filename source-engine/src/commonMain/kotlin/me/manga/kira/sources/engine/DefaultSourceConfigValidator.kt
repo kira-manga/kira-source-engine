@@ -7,6 +7,7 @@ import me.manga.kira.source.contracts.model.FilterDefinition
 import me.manga.kira.source.contracts.model.IconSpec
 import me.manga.kira.source.contracts.model.SourceConfig
 import me.manga.kira.source.contracts.model.SourceConfigDocument
+import me.manga.kira.source.engine.internal.FilterRequestComposer
 import me.manga.kira.source.engine.internal.HeaderNamePolicy
 import me.manga.kira.source.engine.internal.HttpDestination
 import me.manga.kira.source.engine.internal.Templates
@@ -185,7 +186,7 @@ class DefaultSourceConfigValidator(
         }
         validateHostList(tag, "previousHosts", source.previousHosts, errors)
         validateHostList(tag, "previousImageHosts", source.previousImageHosts, errors)
-        validateHostList(tag, "trustedHosts", source.trustedHosts, errors)
+        validateHostList(tag, "trustedHosts", source.trustedHosts, errors, requireTrustedOrigin = true)
         source.icon?.let { validateIcon(it, tag, errors) }
     }
 
@@ -268,11 +269,19 @@ class DefaultSourceConfigValidator(
                     errors += "$tag field '$key' references unknown transform '${transform.fn}'"
                 } else if (transform.fn == "regex-replace" || transform.fn == "regex-extract") {
                     val pattern = transform.args["pattern"].orEmpty()
-                    if (pattern.isNotEmpty()) {
+                    if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+                        errors += "$tag field '$key' transform '${transform.fn}' regex pattern exceeds maximum length of $MAX_REGEX_PATTERN_LENGTH"
+                    } else if (pattern.isNotEmpty()) {
                         try {
                             Regex(pattern)
                         } catch (_: Exception) {
                             errors += "$tag field '$key' transform '${transform.fn}' has an invalid regex pattern"
+                        }
+                    }
+                    if (transform.fn == "regex-extract") {
+                        val group = transform.args["group"]
+                        if (group != null && (group.isEmpty() || group.any { it !in '0'..'9' } || group.toIntOrNull() == null)) {
+                            errors += "$tag field '$key' transform 'regex-extract' has an invalid group (expected non-negative integer)"
                         }
                     }
                 }
@@ -440,6 +449,17 @@ class DefaultSourceConfigValidator(
                 HeaderNamePolicy.isSensitive(request.param) ->
                     errors += "$ftag request.param: sensitive header names are not supported for filters"
             }
+            val staticHeaderValues = buildList {
+                add(filter.default)
+                addAll(filter.defaults)
+                filter.options.forEach { add(it.value) }
+                add(request.trueValue)
+                add(request.falseValue)
+                add(request.delimiter)
+            }
+            if (staticHeaderValues.any { !HeaderNamePolicy.isValidHeaderValue(it) }) {
+                errors += "$ftag request: header filter static values must contain only printable ASCII characters"
+            }
         }
         if (request.encode !in SUPPORTED_FILTER_ENCODINGS) {
             errors += "$ftag request.encode: unknown '${request.encode}' (expected one of $SUPPORTED_FILTER_ENCODINGS)"
@@ -479,6 +499,9 @@ class DefaultSourceConfigValidator(
             if (filter.visibleWhen.isNotEmpty()) {
                 errors += "$ftag visibleWhen: not allowed on a path-target filter " +
                     "(a URL placeholder cannot be conditionally omitted)"
+            }
+            if (!FilterRequestComposer.isSafePathDelimiter(request.delimiter)) {
+                errors += "$ftag request.delimiter: path delimiter contains unsafe URL characters"
             }
         }
 
@@ -638,9 +661,10 @@ class DefaultSourceConfigValidator(
         field: String,
         hosts: List<String>,
         errors: MutableList<String>,
+        requireTrustedOrigin: Boolean = false,
     ) {
         for (host in hosts) {
-            if (!isBareHost(host)) {
+            if (!isBareHost(host, requireTrustedOrigin = requireTrustedOrigin)) {
                 errors += "$tag $field entry '$host' must be a bare host (no scheme, path, or spaces)"
             }
         }
@@ -663,6 +687,8 @@ class DefaultSourceConfigValidator(
         for ((name, value) in source.headers) {
             if (!HeaderNamePolicy.isHttpFieldName(name)) {
                 errors += "$tag headers: header name must be a non-empty ASCII HTTP token without whitespace"
+            } else if (HeaderNamePolicy.isForbiddenRequestHeader(name)) {
+                errors += "$tag headers: forbidden framing or routing header names are not allowed"
             }
             if (!HeaderNamePolicy.isValidHeaderValue(value)) {
                 errors += "$tag headers: header value contains invalid control or non-ASCII characters"
@@ -670,12 +696,20 @@ class DefaultSourceConfigValidator(
         }
     }
 
-    private fun isBareHost(host: String): Boolean {
-        if (host.isBlank() || host.contains("://")) return false
-        // No port suffix either (2026-07 audit): every consumer (urlHost / ConfigHostTrust) compares
-        // portless hosts, so a "host:8080" entry would validate yet silently never match — the exact
-        // authoring mistake this rule exists to reject.
-        return !host.contains('/') && !host.contains(':') && host.none { it.isWhitespace() }
+    private fun isBareHost(
+        host: String,
+        requireTrustedOrigin: Boolean = false,
+    ): Boolean {
+        if (requireTrustedOrigin) {
+            return HttpDestination.trustedHostOrigin(host) != null
+        }
+        if (host.isBlank() ||
+            host.endsWith('.') ||
+            host.any { it in ":/?#@\\%" || it.isWhitespace() || it.code <= 0x20 || it.code in 0x7F..0x9F }
+        ) {
+            return false
+        }
+        return HttpDestination.parse("https://$host") != null
     }
 
     companion object {
@@ -685,6 +719,7 @@ class DefaultSourceConfigValidator(
         internal const val MAX_COLLECTION_ENTRIES = 256
         internal const val MAX_FILTERS = 128
         internal const val MAX_SOURCE_COMPLEXITY = 20_000L
+        internal const val MAX_REGEX_PATTERN_LENGTH = 256
 
         // Lifecycle metadata whitelists (SourceRegistry retirement §2). SUPPORTED_SITE_STATES
         // mirrors the persisted SourceState enum (:data:local) — the catalog sync maps the string

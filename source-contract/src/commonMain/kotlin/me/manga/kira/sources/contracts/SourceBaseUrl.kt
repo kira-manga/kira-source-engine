@@ -9,9 +9,25 @@ package me.manga.kira.source.contracts
  * override a valid immutable descriptor or be mistaken for a user-configured mirror.
  */
 fun sourceBaseUrlHost(value: String): String? {
-    if (value.isEmpty() || value.any { it.isWhitespace() || it.code <= 0x20 || it.code in 0x7F..0x9F || it == '\\' }) {
+    if (value.isEmpty() || value.any {
+            it.isWhitespace() || it.code <= 0x20 || it.code in 0x7F..0x9F || it in "\\\"<>^`{|}"
+        }
+    ) {
         return null
     }
+    var index = 0
+    while (index < value.length) {
+        if (value[index] == '%') {
+            if (index + 2 >= value.length || !value[index + 1].isAsciiHex() || !value[index + 2].isAsciiHex()) {
+                return null
+            }
+            index += 3
+        } else {
+            index++
+        }
+    }
+    val firstHash = value.indexOf('#')
+    if (firstHash >= 0 && value.indexOf('#', startIndex = firstHash + 1) >= 0) return null
     val schemeEnd = value.indexOf("://")
     val hasScheme = schemeEnd > 0
     val scheme = if (hasScheme) value.substring(0, schemeEnd).lowercase() else ""
@@ -36,7 +52,8 @@ fun sourceBaseUrlHost(value: String): String? {
     return host?.lowercase()?.takeIf { it.isNotBlank() }
 }
 
-fun isValidSourceBaseUrl(value: String): Boolean = sourceBaseUrlHost(value) != null
+fun isValidSourceBaseUrl(value: String): Boolean =
+    '?' !in value && '#' !in value && sourceBaseUrlHost(value) != null
 
 private fun bracketedHost(authority: String): String? {
     val closingBracket = authority.indexOf(']')
@@ -53,7 +70,22 @@ private fun domainHost(authority: String): String? {
     val host = authority.substringBefore(':')
     val hasSingleSeparator = separator == authority.indexOf(':')
     val hasValidPort = separator < 0 || isValidPortSuffix(authority.substring(separator))
-    return host.takeIf { it.isNotEmpty() && hasSingleSeparator && hasValidPort }
+    if (host.isEmpty() || !hasSingleSeparator || !hasValidPort) return null
+    if (host.any { it.code < 0xA0 && !it.isAsciiLetter() && it !in '0'..'9' && it !in "-._~!$&'()*+,;=" }) {
+        return null
+    }
+    val labels = host.split('.')
+    if (labels.any { it.isEmpty() }) return null
+    if (host.all { it.code < 0x80 } &&
+        (host.length > MAX_DNS_NAME_LENGTH || labels.any { it.length > MAX_DNS_LABEL_LENGTH })
+    ) {
+        return null
+    }
+    val lastLabel = labels.last().lowercase()
+    val numericLooking = lastLabel.all { it in '0'..'9' } ||
+        (lastLabel.startsWith("0x") && lastLabel.drop(2).all { it.isAsciiHex() })
+    if (numericLooking && !isCanonicalIpv4(host)) return null
+    return host
 }
 
 private fun isValidPortSuffix(suffix: String): Boolean {
@@ -97,8 +129,12 @@ private fun isIpv6Literal(literal: String): Boolean {
     return if (compression >= 0) width < 8 else width == 8
 }
 
+private fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
+
 private fun Char.isAsciiHex(): Boolean = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
 
 private const val SCHEME_SEPARATOR_LENGTH = 3
 private const val MIN_PORT = 1
 private const val MAX_PORT = 65_535
+private const val MAX_DNS_NAME_LENGTH = 253
+private const val MAX_DNS_LABEL_LENGTH = 63

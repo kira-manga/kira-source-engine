@@ -15,6 +15,9 @@ internal class SourceHeaderPolicy(baseUrl: String, imageBase: String, trustedHos
         trustedHosts.toList().mapNotNull { HttpDestination.trustedHostOrigin(it) }.forEach(::add)
     }
 
+    fun isAuthorized(destination: HttpDestination): Boolean =
+        destination.credentialOrigin != null && destination.credentialOrigin in origins
+
     fun headersFor(destination: HttpDestination, snapshot: Map<String, String>): Map<String, String> =
-        if (destination.credentialOrigin != null && destination.credentialOrigin in origins) snapshot else emptyMap()
+        if (isAuthorized(destination)) snapshot else emptyMap()
 }

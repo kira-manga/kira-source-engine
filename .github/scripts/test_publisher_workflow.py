@@ -229,6 +229,10 @@ class PublisherWorkflowTests(fixtures.OwnedFixture):
         self.assertIn("-PkiraPublisherRecordSha256=" + record_hash, command)
         self.assertNotIn("--info", command)
         split = command.index(":promoteKiraPublicationBytes")
+        for flag in ("-Pandroid.builder.sdkDownload=false",
+                     "-Porg.gradle.java.installations.auto-download=false",
+                     "-Pkotlin.compiler.execution.strategy=in-process"):
+            self.assertIn(flag, command[7:split])
         self.assertEqual(command[split + 1:], [part for task in policy.text_lines(self.metadata["producers.txt"]) for part in ("-x", task)])
         target = self.checkout / "build/publication-bytes/input"
         for name, value in self.metadata.items():

@@ -7,7 +7,10 @@ import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import me.manga.kira.source.contracts.*
 import me.manga.kira.source.contracts.model.*
 import me.manga.kira.source.engine.internal.DilarChapterProtocol
@@ -173,13 +176,44 @@ class DilarChapterProtocolTest {
         assertTrue(harness.requests.isEmpty())
     }
 
+    @Test
+    fun inner_timeout_maps_to_timeout_error_while_outer_timeout_rethrows_and_both_close_session() = runTest {
+        val innerHarness = Harness(emptyList(), emptyList(), onExecute = {
+            withTimeout(10L) { delay(100L) }
+            error("unreachable")
+        })
+        assertEquals(SourceEngineResult.Failure(SourceEngineError.Timeout), engine(innerHarness).pages(manga, chapter))
+        assertEquals(1, innerHarness.closed)
+
+        val outerHarness = Harness(emptyList(), emptyList(), onExecute = {
+            delay(100L)
+            error("unreachable")
+        })
+        assertFailsWith<TimeoutCancellationException> {
+            withTimeout(10L) { engine(outerHarness).pages(manga, chapter) }
+        }
+        assertEquals(1, outerHarness.closed)
+    }
+
+    @Test
+    fun unvalidated_dilar_config_with_static_headers_still_fails_closed() = runTest {
+        val harness = Harness(emptyList(), emptyList())
+        val withStatic = config.copy(headers = mapOf("X-Static" to "value"))
+        assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), engine(harness, withStatic).pages(manga, chapter))
+        assertEquals(0, harness.created)
+        assertTrue(harness.requests.isEmpty())
+    }
+
     private fun engine(harness: Harness, source: SourceConfig = config): GenericSourceEngine = GenericSourceEngine(
         source, { error("Regular transport must not be used") }, { error("Captured credentials must not be read") },
         sensitiveHttp = harness, sessionCryptography = harness,
     )
 
     private class Harness(
-        plaintexts: List<String>, responses: List<SourceResponse>, private val cancellation: CancellationException? = null,
+        plaintexts: List<String>,
+        responses: List<SourceResponse>,
+        private val cancellation: CancellationException? = null,
+        private val onExecute: (suspend () -> SourceResponse)? = null,
     ) : SourceSensitiveTransport, SourceSessionCryptography {
         val requests = mutableListOf<SourceRequest>()
         private val plaintexts = ArrayDeque(plaintexts)
@@ -190,6 +224,7 @@ class DilarChapterProtocolTest {
             assertEquals(2 * 1024 * 1024, maxResponseBytes)
             requests += request
             cancellation?.let { throw it }
+            onExecute?.let { return it() }
             return responses.removeFirst()
         }
         override suspend fun createP256Session(): SourceP256Session {

@@ -59,7 +59,7 @@ class GenericSourceClientScriptJsonTest {
         )
         val client = GenericSourceEngine(source(), FakeHttpExecutor(responses), FakeHeaderStore())
         val manga = SourceMangaRef("sj", "en", "x", "https://sj.example.com/x", "")
-        assertTrue(client.details(manga) is SourceEngineResult.Failure)
+        assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), client.details(manga))
     }
 
     @Test
