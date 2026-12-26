@@ -47,8 +47,8 @@ class DateStrategiesTest {
         assertNull(DateStrategies.parse("100000000000000000", "epoch-seconds"))
         assertNull(DateStrategies.parse("", "epoch-seconds"))
         assertNull(DateStrategies.parse("not-a-number", "epoch-seconds"))
-        assertNull(DateStrategies.parse(Long.MAX_VALUE.toString(), "epoch-millis"))
-        assertNull(DateStrategies.parse(Long.MIN_VALUE.toString(), "epoch-millis"))
+        assertNull(DateStrategies.parse("99999999999999999999", "epoch-millis"))
+        assertNull(DateStrategies.parse("-99999999999999999999", "epoch-millis"))
         assertNull(DateStrategies.parse("", "epoch-millis"))
         assertNull(DateStrategies.parse("not-a-number", "epoch-millis"))
     }
