@@ -76,8 +76,8 @@ internal object Transforms {
                 } ?: value
         }
         // Render as a Double's canonical string (e.g. "8" -> "8.0"), matching a Kotlin `Double.toString()`
-        // boundary like Azora's `averageRating?.toString()`. Non-numeric / blank values pass through.
-        "decimal" -> value.toDoubleOrNull()?.toString() ?: value
+        // boundary like Azora's `averageRating?.toString()`. Non-numeric, non-finite, or blank values pass through.
+        "decimal" -> value.toDoubleOrNull()?.takeIf { it.isFinite() }?.toString() ?: value
         "regex-replace" -> {
             val pattern = spec.args["pattern"].orEmpty()
             val replacement = spec.args["replacement"].orEmpty()

@@ -13,6 +13,10 @@ internal object Templates {
         "baseUrl", "imageBase", "page", "pageOffset", "query", "queryEncoded", "queryJson",
         "itemUrl", "chapterUrl", "chapterId", "id",
     )
+    val RESERVED_CHAPTER_PAGE_PARAMS: Set<String> = setOf(
+        "baseUrl", "imageBase", "itemUrl", "chapterUrl", "chapterId", "id",
+        "query", "queryEncoded", "queryJson",
+    )
     val FIELD_VARIABLES: Set<String> = setOf("baseUrl", "imageBase")
 
     /** Inspect exactly the tokens [expand] consumes, not JSON object braces or literal form keys. */

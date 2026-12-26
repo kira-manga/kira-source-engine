@@ -98,6 +98,7 @@ jobs:
             test_github_branch_bypass_proof \
             test_github_publication_receipts \
             test_remote_maven_readback \
+            test_verify_bytecode_and_api \
             2>&1 | tee "$KIRA_CI_ROOT/diagnostics/metadata-audit-ipc.log"
 
       - name: Require existing SDK37 metadata and android.jar (37 or 37.0 layout)
@@ -112,13 +113,13 @@ jobs:
           dk_dir="$RUNNER_TEMP/darwinkit-repo"
           rm -rf -- "$dk_dir"
           git init -q "$dk_dir"
-          git -C "$dk_dir" fetch --depth 1 https://github.com/ios-linux/darwinkit.git 8eff66f98f3f122127773d86699d004a95bf9f54
+          git -C "$dk_dir" fetch --depth 1 https://github.com/ios-linux/darwinkit.git d2a54a0b2b9c3f6f09b22bc6617dc8d45e6e9a79
           git -C "$dk_dir" checkout -q --detach FETCH_HEAD
-          [[ "$(git -C "$dk_dir" rev-parse HEAD)" == "8eff66f98f3f122127773d86699d004a95bf9f54" ]]
+          [[ "$(git -C "$dk_dir" rev-parse HEAD)" == "d2a54a0b2b9c3f6f09b22bc6617dc8d45e6e9a79" ]]
           printf 'DARWINKIT_DIR=%s\n' "$dk_dir" >> "$GITHUB_ENV"
 
       - name: Set up DarwinKit toolchain (LLVM 18)
-        uses: ios-linux/darwinkit/actions/setup-toolchain@8eff66f98f3f122127773d86699d004a95bf9f54 # v1.2.3
+        uses: ios-linux/darwinkit/actions/setup-toolchain@d2a54a0b2b9c3f6f09b22bc6617dc8d45e6e9a79 # v1.2.5
         with:
           install_xtool: 'false'
           install_x86sim: 'false'
@@ -132,7 +133,7 @@ jobs:
         run: bash scripts/darwinkit/stage-apple-sdk-ghcr.sh
 
       - name: Set up Apple SDK cross-compilation environment
-        uses: ios-linux/darwinkit/actions/setup-apple-sdk@8eff66f98f3f122127773d86699d004a95bf9f54 # v1.2.3
+        uses: ios-linux/darwinkit/actions/setup-apple-sdk@d2a54a0b2b9c3f6f09b22bc6617dc8d45e6e9a79 # v1.2.5
         with:
           platform: all
           sdk_mode: xcode-archive
@@ -170,6 +171,12 @@ jobs:
             :source-contract:jvmJar
             :source-engine:jvmJar
             :source-testkit:jvmJar
+            :source-contract:bundleAndroidMainAar
+            :source-engine:bundleAndroidMainAar
+            :source-testkit:bundleAndroidMainAar
+            :source-contract:generateMetadataFileForJvmPublication
+            :source-engine:generateMetadataFileForJvmPublication
+            :source-testkit:generateMetadataFileForJvmPublication
             :source-contract:compileKotlinIosArm64
             :source-engine:compileKotlinIosArm64
             :source-testkit:compileKotlinIosArm64
@@ -181,6 +188,9 @@ jobs:
             for module in source-contract source-engine source-testkit; do
               for generator in generatePomFileFor generateMetadataFileFor; do
                 for publication in KotlinMultiplatform Android Jvm IosArm64 IosSimulatorArm64; do
+                  if [[ "$generator" == "generateMetadataFileFor" && "$publication" == "Jvm" ]]; then
+                    continue
+                  fi
                   roots+=(":${module}:${generator}${publication}Publication")
                 done
               done
@@ -328,191 +338,12 @@ jobs:
           [[ ! -d "$GRADLE_USER_HOME/daemon" ]] || { echo '::error::Owned daemon registry has no installed Gradle launcher'; exit 1; }
           echo 'No installed owned Gradle runtime; no stop/bootstrap needed.'
 
-      - name: Verify Kotlin 2.2 metadata, Java 11 bytecode (major <= 55), and public API surface across all 3 JVM JARs
+      - name: Verify Kotlin 2.2 metadata, Java 11 JVM/AAR bytecode (major <= 55), GMM, and public API surface
         timeout-minutes: 3
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B - <<'PY' 2>&1 | tee "$KIRA_CI_ROOT/diagnostics/jvm-metadata-check.log"
-          import json, os, pathlib, re, shutil, subprocess, zipfile
-
-          MAX_MV = (2, 2, 0)
-          MAX_MAJOR_VERSION = 55
-          MODULES = ("source-contract", "source-engine", "source-testkit")
-          EXCLUDED_NESTED = {"Companion", "DefaultImpls", "WhenMappings", "EntriesMappings"}
-
-          expected_api = json.loads(pathlib.Path("api/public-api-classes.json").read_text(encoding="utf-8"))
-          assert set(expected_api) == set(MODULES), f"Unexpected modules in api/public-api-classes.json: {sorted(expected_api)}"
-
-          root = pathlib.Path(os.environ["KIRA_CI_ROOT"])
-          assert not root.is_symlink() and (root / "tmp").resolve(strict=True) == root / "tmp"
-          scratch = root / "tmp/jvm-metadata-check"
-          shutil.rmtree(scratch, ignore_errors=True)
-          scratch.mkdir(mode=0o700)
-
-          try:
-              for module in MODULES:
-                  libs_dir = pathlib.Path(module) / "build/libs"
-                  jars = sorted(
-                      p for p in libs_dir.glob(f"{module}-jvm-*.jar")
-                      if not p.name.endswith(("-sources.jar", "-javadoc.jar"))
-                  )
-                  assert len(jars) == 1, f"Expected exactly 1 JVM JAR for {module} in {libs_dir}, found: {jars}"
-                  jar_path = jars[0]
-
-                  extract_dir = scratch / module
-                  extract_dir.mkdir(mode=0o700)
-                  class_files = []
-                  class_path_to_fqcn = {}
-                  with zipfile.ZipFile(jar_path, "r") as zf:
-                      for entry in zf.namelist():
-                          if not entry.endswith(".class") or entry == "module-info.class" or entry.startswith("META-INF/"):
-                              continue
-                          parts = pathlib.PurePosixPath(entry).parts
-                          assert parts and not entry.startswith("/") and ".." not in parts, f"Unsafe JAR entry: {entry}"
-                          dest = extract_dir.joinpath(*parts)
-                          dest.parent.mkdir(parents=True, exist_ok=True)
-                          dest.write_bytes(zf.read(entry))
-                          dest_str = str(dest)
-                          class_files.append(dest_str)
-                          class_path_to_fqcn[dest_str] = entry[:-len(".class")].replace("/", ".")
-
-                  assert class_files, f"No .class files found in {jar_path}"
-
-                  checked = 0
-                  seen_versions = set()
-                  violations = []
-                  major_checked = 0
-                  seen_major_versions = set()
-                  major_violations = []
-                  observed_public_classes = set()
-                  public_class_paths = []
-                  for i in range(0, len(class_files), 100):
-                      batch = class_files[i:i + 100]
-                      proc = subprocess.run(
-                          ["javap", "-v", *batch],
-                          check=True,
-                          capture_output=True,
-                          text=True,
-                      )
-                      current_class = None
-                      in_metadata = False
-                      metadata_indent = ""
-                      saw_mv = False
-                      saw_major = False
-                      saw_class_decl = False
-                      for line in proc.stdout.splitlines():
-                          if line.startswith("Classfile "):
-                              if current_class is not None and not saw_major:
-                                  raise AssertionError(f"Missing bytecode major version in {current_class}")
-                              if in_metadata and not saw_mv:
-                                  raise AssertionError(f"kotlin.Metadata without mv in {current_class}")
-                              current_class = line.split("Classfile ", 1)[1].strip()
-                              in_metadata = False
-                              saw_mv = False
-                              saw_major = False
-                              saw_class_decl = False
-                              continue
-                          if current_class is not None and not saw_class_decl and not line.startswith(" "):
-                              if re.search(r"\b(class|interface|enum)\s+", line):
-                                  saw_class_decl = True
-                                  if line.startswith("public "):
-                                      fqcn = class_path_to_fqcn.get(current_class)
-                                      if fqcn and not fqcn.startswith("me.manga.kira.source.engine.internal."):
-                                          if "$" not in fqcn:
-                                              observed_public_classes.add(fqcn)
-                                              public_class_paths.append(current_class)
-                                          else:
-                                              _, inner = fqcn.split("$", 1)
-                                              if (
-                                                  inner not in EXCLUDED_NESTED
-                                                  and not inner.startswith("$")
-                                                  and "$" not in inner
-                                                  and not inner.isdigit()
-                                              ):
-                                                  observed_public_classes.add(fqcn)
-                                                  public_class_paths.append(current_class)
-                          if not saw_major and not in_metadata:
-                              major_match = re.match(r"^\s+major version:\s*(\d+)\s*$", line)
-                              if major_match:
-                                  major = int(major_match.group(1))
-                                  saw_major = True
-                                  major_checked += 1
-                                  seen_major_versions.add(major)
-                                  if major > MAX_MAJOR_VERSION:
-                                      major_violations.append((current_class, major))
-                                  continue
-                          meta_open = re.match(r"^(\s*)kotlin\.Metadata\(\s*$", line)
-                          if meta_open:
-                              in_metadata = True
-                              metadata_indent = meta_open.group(1)
-                              saw_mv = False
-                              continue
-                          if in_metadata:
-                              if re.match(r"^" + re.escape(metadata_indent) + r"\),?\s*$", line):
-                                  if not saw_mv:
-                                      raise AssertionError(f"kotlin.Metadata without mv in {current_class}")
-                                  in_metadata = False
-                                  continue
-                              mv_match = re.match(r"^\s+mv=\[\s*([0-9,\s]+?)\s*\],?\s*$", line)
-                              if mv_match:
-                                  mv = tuple(int(part.strip()) for part in mv_match.group(1).split(","))
-                                  assert len(mv) >= 2, f"Malformed mv={mv} in {current_class}"
-                                  saw_mv = True
-                                  checked += 1
-                                  seen_versions.add(mv)
-                                  if mv > MAX_MV:
-                                      violations.append((current_class, mv))
-                      if current_class is not None and not saw_major:
-                          raise AssertionError(f"Missing bytecode major version in {current_class}")
-                      if in_metadata and not saw_mv:
-                          raise AssertionError(f"Unterminated kotlin.Metadata without mv in {current_class}")
-
-                  assert checked > 0, f"No @kotlin.Metadata annotations found in {jar_path}"
-                  assert not violations, f"Kotlin metadata version exceeds {MAX_MV} in {jar_path}: {violations}"
-                  assert major_checked == len(class_files), (
-                      f"Expected major version for all {len(class_files)} classes in {jar_path}, checked {major_checked}"
-                  )
-                  assert not major_violations, (
-                      f"JVM bytecode major version exceeds {MAX_MAJOR_VERSION} (Java 11) in {jar_path}: {major_violations}"
-                  )
-                  expected_set = set(expected_api[module])
-                  assert observed_public_classes == expected_set, (
-                      f"Public API class surface drift in {module}: "
-                      f"added={sorted(observed_public_classes - expected_set)}, "
-                      f"removed={sorted(expected_set - observed_public_classes)}"
-                  )
-
-                  if public_class_paths:
-                      dump = subprocess.run(
-                          ["javap", "-public", *sorted(public_class_paths)],
-                          check=True,
-                          capture_output=True,
-                          text=True,
-                      )
-                      (root / f"diagnostics/public-api-{module}.txt").write_text(dump.stdout, encoding="utf-8")
-
-                  module_meta = pathlib.Path(module) / "build/publications/jvm/module.json"
-                  if module_meta.is_file():
-                      gmm = json.loads(module_meta.read_text(encoding="utf-8"))
-                      jvm_versions = [
-                          v.get("attributes", {}).get("org.gradle.jvm.version")
-                          for v in gmm.get("variants", [])
-                          if "org.gradle.jvm.version" in v.get("attributes", {})
-                      ]
-                      assert jvm_versions and all(ver == 11 for ver in jvm_versions), (
-                          f"Expected org.gradle.jvm.version=11 in {module_meta}, found: {jvm_versions}"
-                      )
-
-                  print(
-                      f"{jar_path}: verified {checked} @kotlin.Metadata annotations "
-                      f"across {len(class_files)} classes; mv={sorted(seen_versions)} <= {MAX_MV}; "
-                      f"major={sorted(seen_major_versions)} <= {MAX_MAJOR_VERSION}; "
-                      f"public API classes={len(observed_public_classes)} matched baseline"
-                  )
-          finally:
-              shutil.rmtree(scratch, ignore_errors=True)
-          PY
+          python3 -B .github/scripts/verify_bytecode_and_api.py 2>&1 | tee "$KIRA_CI_ROOT/diagnostics/jvm-metadata-check.log"
 
       - name: Compare committed inputs at the phase boundary
         run: python3 -B .github/scripts/publication_policy.py ci-check --state "$KIRA_CI_ROOT/before.json"
@@ -620,6 +451,7 @@ jobs:
           BOOTSTRAP_OUTCOME: ${{ steps.bootstrap.outcome }}
           ADMISSION_OUTCOME: ${{ steps.eligibility.outcome }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
+          LINUX_NATIVE_TEST_OUTCOME: ${{ steps.linux_native_test.outcome }}
           EXPORT_OUTCOME: ${{ steps.export.outcome }}
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
         run: |
@@ -630,8 +462,8 @@ jobs:
           [[ ! -L "$root/diagnostics" ]]
           mkdir -p "$root/diagnostics"
           printf 'ready=true\n' >> "$GITHUB_OUTPUT"
-          printf 'java=%s\nbootstrap=%s\nadmission=%s\nbuild=%s\nexport=%s\narchive_upload=%s\n' \
-            "$JAVA_OUTCOME" "$BOOTSTRAP_OUTCOME" "$ADMISSION_OUTCOME" "$BUILD_OUTCOME" "$EXPORT_OUTCOME" "$UPLOAD_OUTCOME" \
+          printf 'java=%s\nbootstrap=%s\nadmission=%s\nbuild=%s\nlinux_native_test=%s\nexport=%s\narchive_upload=%s\n' \
+            "$JAVA_OUTCOME" "$BOOTSTRAP_OUTCOME" "$ADMISSION_OUTCOME" "$BUILD_OUTCOME" "$LINUX_NATIVE_TEST_OUTCOME" "$EXPORT_OUTCOME" "$UPLOAD_OUTCOME" \
             > "$root/diagnostics/phase-outcomes.txt"
           status=0
           stop_owned_gradle() {

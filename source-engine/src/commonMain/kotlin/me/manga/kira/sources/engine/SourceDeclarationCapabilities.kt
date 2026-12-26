@@ -116,8 +116,12 @@ public class SourceDeclarationCapabilities(
                     finding("pagination.counter.required", "$path.pageParam", "A chapter termination locator requires a counter variable.")
                 }
             } else {
-                if (counter == "chapterId") {
-                    finding("pagination.counter.reserved", "$path.pageParam", "The chapter identity cannot be a pagination counter.")
+                if (counter in Templates.RESERVED_CHAPTER_PAGE_PARAMS) {
+                    finding(
+                        "pagination.counter.reserved",
+                        "$path.pageParam",
+                        "Reserved request variables cannot be used as a chapter pagination counter.",
+                    )
                 } else if (!Templates.isVariableName(counter)) {
                     finding("pagination.counter.name", "$path.pageParam", "The chapter counter must be a template variable name.")
                 } else if (templates.none { counter in Templates.references(it) }) {

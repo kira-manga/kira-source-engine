@@ -33,6 +33,7 @@ public class FixtureSourceTransport(
 ) : SourceTransport {
     private val responses: Map<FixtureRequestKey, SourceResponse> = responses.toMap()
     private val mutex: Mutex = Mutex()
+    private val backing: ArrayList<SourceRequest> = ArrayList()
 
     @Volatile
     private var recordedRequests: List<SourceRequest> = emptyList()
@@ -43,9 +44,17 @@ public class FixtureSourceTransport(
     public suspend fun recordedRequests(): List<SourceRequest> =
         mutex.withLock { recordedRequests }
 
+    public suspend fun clear() {
+        mutex.withLock {
+            backing.clear()
+            recordedRequests = emptyList()
+        }
+    }
+
     public override suspend fun execute(request: SourceRequest): SourceResponse {
         mutex.withLock {
-            recordedRequests = recordedRequests + request
+            backing.add(request)
+            recordedRequests = backing.toList()
         }
         return responses[FixtureRequestKey(request.method, request.url)]
             ?: SourceResponse(status = 404, body = "")
