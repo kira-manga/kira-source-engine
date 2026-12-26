@@ -690,7 +690,9 @@ public class GenericSourceEngine(
         baseUrl: String,
         precomputedHeaders: Map<String, String>,
     ): SourceEngineResult<List<SourceChapter>> {
-        if (endpoint.pageParam == "chapterId") return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+        if (endpoint.pageParam in Templates.RESERVED_CHAPTER_PAGE_PARAMS) {
+            return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+        }
         if (endpoint.pageParam.isEmpty()) {
             return runRequest(endpoint, baseVars, precomputedHeaders = precomputedHeaders, requireItemId = true) { resp ->
                 chaptersFrom(Extractor.parse(resp.body, baseUrl, endpoint), baseUrl).orderedChapters()

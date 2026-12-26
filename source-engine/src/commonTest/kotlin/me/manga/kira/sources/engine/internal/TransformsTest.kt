@@ -93,6 +93,13 @@ class TransformsTest {
     }
 
     @Test
+    fun decimal_passes_through_non_finite_doubles() {
+        for (nonFinite in listOf("NaN", "Infinity", "-Infinity", " NaN ", "1e400", "-1e400")) {
+            assertEquals(nonFinite, Transforms.apply(nonFinite, listOf(t("decimal"))))
+        }
+    }
+
+    @Test
     fun precompiled_regex_map_is_honored_for_regex_replace_and_extract() {
         val compiled = mapOf(
             "[^0-9]" to Regex("[^0-9]"),

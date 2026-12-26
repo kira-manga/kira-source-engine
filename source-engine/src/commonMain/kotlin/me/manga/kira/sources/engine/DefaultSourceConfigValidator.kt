@@ -310,6 +310,7 @@ public class DefaultSourceConfigValidator(
         if (source.filters.isEmpty()) return
 
         val byId = mutableMapOf<String, FilterDefinition>()
+        val seenPlaceholderParams = mutableSetOf<Triple<String, String, String>>()
         for (filter in source.filters) {
             val ftag = "$tag filters: filter '${filter.id}':"
             if (filter.id.isBlank()) {
@@ -325,7 +326,7 @@ public class DefaultSourceConfigValidator(
             validateStandardFilterId(filter, ftag, errors)
             validateFilterOptions(filter, ftag, errors)
             validateFilterDefaults(filter, ftag, errors)
-            validateFilterRequest(source, filter, ftag, errors)
+            validateFilterRequest(source, filter, ftag, seenPlaceholderParams, errors)
         }
         // Cross-filter rules need the complete id map first.
         for (filter in source.filters) {
@@ -432,6 +433,7 @@ public class DefaultSourceConfigValidator(
         source: SourceConfig,
         filter: FilterDefinition,
         ftag: String,
+        seenPlaceholderParams: MutableSet<Triple<String, String, String>>,
         errors: MutableList<String>,
     ) {
         val request = filter.request
@@ -507,6 +509,15 @@ public class DefaultSourceConfigValidator(
 
         // Per-endpoint checks for every verb the filter applies to.
         if (filter.appliesTo.isEmpty()) errors += "$ftag appliesTo: must not be empty"
+        if (isPlaceholderTarget && request.param.isNotBlank()) {
+            for (verb in filter.appliesTo.distinct()) {
+                if (verb in SUPPORTED_FILTER_VERBS &&
+                    !seenPlaceholderParams.add(Triple(verb, request.target, request.param))
+                ) {
+                    errors += "$ftag appliesTo '$verb': duplicate ${request.target} placeholder param '${request.param}'"
+                }
+            }
+        }
         for (verb in filter.appliesTo) {
             val etag = "$ftag appliesTo '$verb':"
             if (verb !in SUPPORTED_FILTER_VERBS) {
@@ -617,8 +628,8 @@ public class DefaultSourceConfigValidator(
         }
     }
 
-    // The visibleWhen graph must be acyclic. Kahn's algorithm keeps traversal iterative so a
-    // maliciously deep signed document cannot overflow the stack.
+    // The visibleWhen + excludeOf dependency graph must be acyclic. Kahn's algorithm keeps
+    // traversal iterative so a maliciously deep signed document cannot overflow the stack.
     private fun detectVisibilityCycles(
         filters: List<FilterDefinition>,
         tag: String,
@@ -634,6 +645,9 @@ public class DefaultSourceConfigValidator(
                     .map { it.filter }
                     .filter { it in byId }
                     .toCollection(linkedSetOf())
+            if (filter.excludeOf.isNotBlank() && filter.excludeOf in byId) {
+                dependencies += filter.excludeOf
+            }
             edges[id] = dependencies
             dependencies.forEach { dependency -> indegree[dependency] = indegree.getValue(dependency) + 1 }
         }

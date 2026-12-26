@@ -68,4 +68,31 @@ class FixtureTransportTest {
         assertEquals(expectedUrls, transport.requests.map { it.url }.toSet())
         assertEquals(transport.requests, transport.recordedRequests())
     }
+
+    @Test
+    fun clear_resets_recorded_requests_without_mutating_existing_snapshots() = runTest {
+        val req1 = SourceRequest("https://example.test/one")
+        val req2 = SourceRequest("https://example.test/two")
+        val transport = FixtureSourceTransport(
+            mapOf(
+                FixtureRequestKey(SourceHttpMethod.GET, req1.url) to SourceResponse(200, "one"),
+                FixtureRequestKey(SourceHttpMethod.GET, req2.url) to SourceResponse(200, "two"),
+            ),
+        )
+
+        transport.execute(req1)
+        val snapshotBeforeClear = transport.requests
+        assertEquals(listOf(req1), snapshotBeforeClear)
+
+        transport.clear()
+
+        assertEquals(emptyList(), transport.requests)
+        assertEquals(emptyList(), transport.recordedRequests())
+        assertEquals(listOf(req1), snapshotBeforeClear)
+
+        transport.execute(req2)
+        assertEquals(listOf(req2), transport.requests)
+        assertEquals(listOf(req2), transport.recordedRequests())
+        assertEquals(listOf(req1), snapshotBeforeClear)
+    }
 }

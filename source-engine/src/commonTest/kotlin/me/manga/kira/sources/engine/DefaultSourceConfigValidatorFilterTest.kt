@@ -892,4 +892,82 @@ class DefaultSourceConfigValidatorFilterTest {
             assertTrue(errors.any { it.contains("printable ASCII") }, "id=${bad.id}: $errors")
         }
     }
+
+    @Test
+    fun visibleWhen_and_excludeOf_cross_dependency_cycles_are_rejected() {
+        // Direct 2-node cycle: genres depends on excluded_genres via visibleWhen, while
+        // excluded_genres depends on genres via excludeOf.
+        val included =
+            multiselect(id = "genres").copy(
+                visibleWhen = listOf(FilterConditionSpec(filter = "excluded_genres", anyOf = listOf("action"))),
+            )
+        val excluded = multiselect(id = "excluded_genres", excludeOf = "genres")
+        assertRejected(source(listOf(included, excluded)), "dependency cycle detected")
+
+        // Indirect 3-node cycle: genres -> sort (visibleWhen) -> excluded_genres (visibleWhen) -> genres (excludeOf).
+        val inc3 =
+            multiselect(id = "genres").copy(
+                visibleWhen = listOf(FilterConditionSpec(filter = "sort", anyOf = listOf("latest"))),
+            )
+        val mid3 =
+            select(id = "sort").copy(
+                visibleWhen = listOf(FilterConditionSpec(filter = "excluded_genres", anyOf = listOf("action"))),
+            )
+        val exc3 = multiselect(id = "excluded_genres", excludeOf = "genres")
+        assertRejected(source(listOf(inc3, mid3, exc3)), "dependency cycle detected")
+
+        // Acyclic diamond (excluded depends on genres via both excludeOf and visibleWhen) remains valid.
+        val validInc = multiselect(id = "genres")
+        val validExc =
+            multiselect(id = "excluded_genres", excludeOf = "genres").copy(
+                visibleWhen = listOf(FilterConditionSpec(filter = "genres", anyOf = listOf("action"))),
+            )
+        assertEquals(emptyList(), errorsOf(source(listOf(validInc, validExc))))
+    }
+
+    @Test
+    fun duplicate_placeholder_params_for_path_and_body_json_are_rejected() {
+        val pathEndpoints =
+            mapOf(
+                "home" to EndpointSpec(url = "{baseUrl}/h", listSelector = "div"),
+                "search" to EndpointSpec(url = "{baseUrl}/{seg_a}/{seg_b}?q={queryEncoded}", listSelector = "div"),
+            )
+        val pathOne = select(id = "sort", default = "latest", request = FilterRequestSpec(target = "path", param = "seg_a"))
+        val pathDup = select(id = "status", default = "latest", request = FilterRequestSpec(target = "path", param = "seg_a"))
+        val pathDistinct = select(id = "status", default = "latest", request = FilterRequestSpec(target = "path", param = "seg_b"))
+        assertRejected(
+            source(listOf(pathOne, pathDup), endpoints = pathEndpoints),
+            "duplicate path placeholder param 'seg_a'",
+        )
+        assertEquals(emptyList(), errorsOf(source(listOf(pathOne, pathDistinct), endpoints = pathEndpoints)))
+
+        val jsonEndpoints =
+            mapOf(
+                "home" to EndpointSpec(url = "{baseUrl}/h", root = "items"),
+                "search" to
+                    EndpointSpec(
+                        url = "{baseUrl}/api/search",
+                        method = "post-json",
+                        jsonBody = """{"q":"{queryJson}","a":{body_a},"b":{body_b}}""",
+                        root = "items",
+                    ),
+            )
+        val jsonOne =
+            multiselect(id = "genres").copy(
+                request = FilterRequestSpec(target = "body-json", param = "body_a", encode = "json-array"),
+            )
+        val jsonDup =
+            multiselect(id = "status").copy(
+                request = FilterRequestSpec(target = "body-json", param = "body_a", encode = "json-array"),
+            )
+        val jsonDistinct =
+            multiselect(id = "status").copy(
+                request = FilterRequestSpec(target = "body-json", param = "body_b", encode = "json-array"),
+            )
+        assertRejected(
+            source(listOf(jsonOne, jsonDup), endpoints = jsonEndpoints),
+            "duplicate body-json placeholder param 'body_a'",
+        )
+        assertEquals(emptyList(), errorsOf(source(listOf(jsonOne, jsonDistinct), endpoints = jsonEndpoints)))
+    }
 }

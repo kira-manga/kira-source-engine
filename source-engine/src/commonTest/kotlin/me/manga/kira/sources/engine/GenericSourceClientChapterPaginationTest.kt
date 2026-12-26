@@ -175,6 +175,45 @@ class GenericSourceClientChapterPaginationTest {
             assertEquals(listOf(jsonManga.url) + (1..200).map(::jsonPageUrl), requested)
         }
     }
+
+    @Test
+    fun reserved_request_variables_as_chapter_page_param_fail_closed_at_runtime() = runTest {
+        val base = source("pg-json")
+        val baseChapters = base.endpoints.getValue("chapters")
+        val reservedNames = listOf(
+            "baseUrl", "imageBase", "itemUrl", "chapterUrl", "chapterId", "id",
+            "query", "queryEncoded", "queryJson",
+        )
+        for (reserved in reservedNames) {
+            val requested = mutableListOf<String>()
+            val http = SourceTransport { request ->
+                requested += request.url
+                SourceResponse(200, PAGINATION_RESPONSES.getValue(jsonManga.url))
+            }
+            val badSource = base.copy(
+                endpoints = base.endpoints + ("chapters" to baseChapters.copy(pageParam = reserved)),
+            )
+            val result = GenericSourceEngine(badSource, http, FakeHeaderStore()).details(jsonManga)
+            assertEquals(
+                SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+                result,
+                "reserved pageParam '$reserved' must fail closed",
+            )
+            assertEquals(listOf(jsonManga.url), requested, "reserved pageParam '$reserved' must not call chapters")
+        }
+
+        val offsetSource = base.copy(
+            endpoints = base.endpoints + (
+                "chapters" to baseChapters.copy(
+                    url = "{baseUrl}/series/{id}/episodes?page={pageOffset}",
+                    pageParam = "pageOffset",
+                )
+            ),
+        )
+        val offsetHttp = FakeHttpExecutor(PAGINATION_RESPONSES)
+        val offsetDetails = GenericSourceEngine(offsetSource, offsetHttp, FakeHeaderStore()).details(jsonManga).valueOrFail()
+        assertEquals(listOf("E1", "E2", "E3"), offsetDetails.chapters.map { it.name })
+    }
 }
 
 private const val PAGINATION_CONFIG = """

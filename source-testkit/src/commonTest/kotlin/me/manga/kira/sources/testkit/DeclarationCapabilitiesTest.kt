@@ -224,6 +224,55 @@ class DeclarationCapabilitiesTest {
         assertEquals(emptyList(), requests)
     }
 
+    @Test
+    fun reserved_request_variables_cannot_be_used_as_chapters_page_param() {
+        val reservedNames = listOf(
+            "baseUrl", "imageBase", "itemUrl", "chapterUrl", "chapterId", "id",
+            "query", "queryEncoded", "queryJson",
+        )
+        for (reserved in reservedNames) {
+            val cfg = DeclarationCapabilityFixtures.seededRequestNames.copy(
+                endpoints = mapOf(
+                    "home" to EndpointSpec("{baseUrl}/home", root = "items"),
+                    "chapters" to EndpointSpec(
+                        url = "{baseUrl}/chapters?p={$reserved}",
+                        root = "chapters",
+                        pageParam = reserved,
+                        lastPageLocator = "next",
+                    ),
+                ),
+            )
+            val findings = capabilities.validate(cfg)
+            assertEquals(
+                listOf(ExpectedDeclarationFinding("pagination.counter.reserved", "endpoints[chapters].pageParam")),
+                findings.map { ExpectedDeclarationFinding(it.code, it.path) },
+                "reserved pageParam '$reserved' must emit pagination.counter.reserved",
+            )
+            val validation = validator.validate(document(cfg))
+            assertFalse(validation.isValid, "reserved pageParam '$reserved' must fail validation")
+            assertTrue(
+                validation.errors.any { "[pagination.counter.reserved]" in it && "endpoints[chapters].pageParam" in it },
+                "reserved pageParam '$reserved': ${validation.errors}",
+            )
+        }
+
+        for (allowed in listOf("page", "pageOffset")) {
+            val cfg = DeclarationCapabilityFixtures.seededRequestNames.copy(
+                endpoints = mapOf(
+                    "home" to EndpointSpec("{baseUrl}/home", root = "items"),
+                    "chapters" to EndpointSpec(
+                        url = "{itemUrl}/chapters?p={$allowed}",
+                        root = "chapters",
+                        pageParam = allowed,
+                        lastPageLocator = "next",
+                    ),
+                ),
+            )
+            assertEquals(emptyList(), capabilities.validate(cfg), "allowed pageParam '$allowed'")
+            assertEquals(emptyList(), validator.validate(document(cfg)).errors, "allowed pageParam '$allowed'")
+        }
+    }
+
     private fun document(source: SourceConfig) = SourceConfigDocument(1, sources = listOf(source))
 
     private fun manga(source: SourceConfig) = SourceMangaRef(source.api, source.language, "Book", "https://example.test/book/42/", "")

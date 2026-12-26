@@ -117,12 +117,12 @@ contract or consumer; the separate Stage B workflow recipe is described below. O
 `kiraPublicationMode` add no publishing repository and retain Maven-local behavior.
 
 After separate admission, `gradle/publication-gates.gradle.kts` has two local modes. Both
-require Gradle9.6.1, the actually applied KGP2.2.21 plugin in every module, Java21, offline
+require Gradle9.6.1, the actually applied KGP2.4.21 plugin in every module, Java21, offline
 operation, no configuration cache and a canonical numeric version. An explicit `VERSION_NAME`
 override is only for separately admitted owned-local qualification; SNAPSHOT is ineligible.
 Missing SDK37/cached prerequisites are a stop,
-not permission to download them. A complete macOS
-producer and a fresh compatible promotion workspace are the initial qualification target.
+not permission to download them. A complete Linux/X64 DarwinKit
+producer and a fresh compatible promotion workspace are the qualification target.
 
 The pinned read-only model adapter reads `PublicationInternal.component`,
 `SoftwareComponentInternal.usages` and `MavenPomInternal.dependencies`; it never runs an
@@ -248,21 +248,22 @@ For an admitted canonical integration commit, the candidate-only recipe is delib
    build scripts. Only the explicit root `.gradle`, `.kotlin`, `build` and three module
    `build` output directories are exempt **after** fresh-workspace admission, not arbitrary
    `**/build` paths. Recheck at the phase boundary, after export and during archive creation.
-2. In **one macOS workspace**, create and boot one owned simulator using an already installed
-   available iOS runtime (bounded420s readiness; no runtime download). The same online `check`
-   invocation includes all three unfiltered `iosSimulatorArm64Test` task roots with that exact
-   `--device` UUID and, only for candidates, thirty native POM/GMM generator roots
-   (three modules × two generators × five publications).
+2. In **one Linux (`ubuntu-24.04`) workspace** with the pinned `ios-linux/darwinkit`
+   Kotlin/Native Linux-to-Apple overlay staged under `$RUNNER_TEMP`, run the single online
+   `check` invocation (excluding `iosSimulatorArm64Test`, which requires an Apple simulator host,
+   while compiling `iosArm64`, linking `linkDebugTestIosSimulatorArm64`, building JVM JARs,
+   Android AARs, and JVM GMM metadata for all three modules, and—only for candidates—generating
+   the remaining native POM/GMM descriptors across three modules × two generators × five
+   publications), followed by native `commonTest` execution via `:source-*:linuxX64Test`.
    This invocation has no `kiraPublicationMode`. It is followed, on success only, by the same
    workspace's offline `:exportKiraPublicationBytes` with explicit export mode. No Maven-local,
-   second producer, target sharding, arbitrary exclusions, test rerun in export or promotion.
+   second producer, target sharding, test rerun in export or promotion.
 3. Use fresh job-owned Gradle/Native homes, no dependency/project-output cache restore, no
    build/configuration cache, one worker, in-process Kotlin compilation, bounded heap and a
    job timeout. Stop the owned Gradle workers between phases and after export. Hosted tool
-   and resource admission remains separate. After production's Gradle stop, immediately shut down
-   and delete the exact owned simulator, including after failed production. Final always-cleanup
-   retains reservation-based recovery for partial setup/deletion, verifies absence, and preserves
-   its result alongside existing evidence.
+   and resource admission remains separate. Final always-cleanup scrubs temporary Apple SDK
+   inputs, removes only admitted generated roots and the owned runtime after diagnostics upload,
+   verifies absence, and preserves its result alongside existing evidence.
    `--offline` is not a network sandbox and cache
    presence is not provenance. Descriptor execution during export remains allowed; this is
    not the separate promotion's no-regeneration proof.
@@ -639,7 +640,7 @@ and authenticated Maven observations must agree on an unused candidate. A Maven4
 is never absence authority. Backend preview or source tests do not establish real package
 consumer parity; those qualified inputs remain a separate operational requirement.
 
-The protected branch requires actual hosted Darwin/ARM64, existing Java21/Gradle9.6.1 admission,
+The protected branch requires actual hosted Linux/X64 (`ubuntu-24.04`) with the pinned `ios-linux/darwinkit` overlay, existing Java21/Gradle9.6.1 admission,
 no build/configuration cache, no `--continue` or dependency refresh, and the exact whole-cohort producer exclusions.
 Only `promote-remote` requires an online Gradle invocation: Gradle's offline transport refuses native
 remote uploads. Export and owned-file promotion remain offline. Restore/verify task bodies remain
@@ -703,7 +704,7 @@ outcome closes/unlinks the owned socket and follows the existing native worker-s
 This is a same-UID private runner boundary, not protection from a compromised host. Existing
 HTTPS DNS resolution still has no separate hard deadline. New helper bytes require a new
 genuine producer/seal and actual platform qualification, not overlaying an old cohort.
-The existing Darwin CI runs the focused IPC and native CLI classes before bootstrap, retaining their log;
+The existing Linux CI runs the focused IPC and native CLI classes before bootstrap, retaining their log;
 the latter launches the real system interpreter with a clean environment and malformed `{}` input,
 requiring request-schema refusal rather than startup refusal, with network/subprocess activity forbidden.
 The IPC class's disposable test-only roots use resolved `/tmp` so the100-byte production socket bound
