@@ -1,3 +1,4 @@
+import org.gradle.api.attributes.java.TargetJvmVersion
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
@@ -31,6 +32,9 @@ kotlin {
     }
 
     jvm {
+        attributes {
+            attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, 11)
+        }
         compilerOptions {
             apiVersion.set(KotlinVersion.KOTLIN_2_2)
             languageVersion.set(KotlinVersion.KOTLIN_2_2)
