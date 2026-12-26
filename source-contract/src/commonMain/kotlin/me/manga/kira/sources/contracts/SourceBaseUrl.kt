@@ -8,7 +8,7 @@ package me.manga.kira.source.contracts
  * the signed-config validator so a corrupt or stale persisted value such as `about:about` cannot
  * override a valid immutable descriptor or be mistaken for a user-configured mirror.
  */
-fun sourceBaseUrlHost(value: String): String? {
+public fun sourceBaseUrlHost(value: String): String? {
     if (value.isEmpty() || value.any {
             it.isWhitespace() || it.code <= 0x20 || it.code in 0x7F..0x9F || it in "\\\"<>^`{|}"
         }
@@ -52,7 +52,7 @@ fun sourceBaseUrlHost(value: String): String? {
     return host?.lowercase()?.takeIf { it.isNotBlank() }
 }
 
-fun isValidSourceBaseUrl(value: String): Boolean =
+public fun isValidSourceBaseUrl(value: String): Boolean =
     '?' !in value && '#' !in value && sourceBaseUrlHost(value) != null
 
 private fun bracketedHost(authority: String): String? {

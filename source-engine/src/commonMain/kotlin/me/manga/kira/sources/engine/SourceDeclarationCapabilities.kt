@@ -14,10 +14,10 @@ import me.manga.kira.source.engine.internal.Templates
  * [code] is a stable machine-readable category. [message] never includes submitted values or parser
  * messages, so adapters need not parse or forward exception text to locate a finding.
  */
-data class SourceDeclarationFinding(
-    val code: String,
-    val path: String,
-    val message: String,
+public data class SourceDeclarationFinding(
+    public val code: String,
+    public val path: String,
+    public val message: String,
 )
 
 /**
@@ -35,10 +35,10 @@ data class SourceDeclarationFinding(
  * template tokens share the executor's parsers; CSS uses its actual Ksoup selector parser. Context
  * routing mirrors GenericSourceEngine's request/mapping helpers and is pinned by reusable fixtures.
  */
-class SourceDeclarationCapabilities(
+public class SourceDeclarationCapabilities(
     private val strategies: StrategyRegistry = DefaultStrategyRegistry(),
 ) {
-    fun validate(source: SourceConfig): List<SourceDeclarationFinding> =
+    public fun validate(source: SourceConfig): List<SourceDeclarationFinding> =
         if (source.engine != "generic") emptyList() else Inspection(source, strategies).validate()
 
     private class Inspection(

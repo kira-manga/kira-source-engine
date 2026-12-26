@@ -240,13 +240,13 @@ class OwnedFilePromotionTests(fixtures.OwnedFixture):
         self.assertFalse(self.job.root.exists())
         self.assertFalse(self.producer.exists())
 
-    def test_check_workflow_pins_actual_cohort_and_never_requests_write_or_producer_tasks(self):
+    def test_check_workflow_requires_explicit_selection_and_never_requests_write_or_producer_tasks(self):
         text = (Path(__file__).resolve().parents[1] / "workflows/owned-file-promotion-check.yml").read_text()
-        selected_text = text.split("SELECTED_PRODUCER: >-\n", 1)[1].split("\njobs:", 1)[0]
-        selected = json.loads(selected_text)
-        policy.expected_identity(selected)
-        self.assertEqual((selected["source_sha"], selected["run_id"], selected["run_attempt"]), (SELECTED_SHA, SELECTED_RUN, 1))
-        for required in ("github.repository_id == '1310736214'", "github.run_attempt == 1", caller.CONTROL_REF,
+        self.assertNotIn("SELECTED_PRODUCER", text)
+        self.assertNotIn("\n  push:\n", text)
+        for required in ("required: true", "KIRA_PRODUCER_SELECTION: ${{ inputs.selection }}",
+                         "github.event_name == 'workflow_dispatch'",
+                         "github.repository_id == '1310736214'", "github.run_attempt == 1", caller.CONTROL_REF,
                          "github.workflow_sha == github.sha", "persist-credentials: false", "java-version: '21'",
                          "runs-on: ubuntu-24.04"):
             self.assertIn(required, text)

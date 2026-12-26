@@ -10,14 +10,14 @@ import me.manga.kira.source.contracts.model.PaginationSpec
 import me.manga.kira.source.contracts.model.SourceConfig
 
 /** Data-only expectation: consumers compare structured findings, never parse display messages. */
-data class ExpectedDeclarationFinding(val code: String, val path: String)
+public data class ExpectedDeclarationFinding(public val code: String, public val path: String)
 
-data class DeclarationCapabilityFixture(
-    val id: String,
-    val source: SourceConfig,
-    val expectedFindings: List<ExpectedDeclarationFinding> = emptyList(),
+public data class DeclarationCapabilityFixture(
+    public val id: String,
+    public val source: SourceConfig,
+    public val expectedFindings: List<ExpectedDeclarationFinding> = emptyList(),
     /** Important limits of the assertion, rather than a claim of response-data validity. */
-    val note: String = "",
+    public val note: String = "",
 )
 
 /**
@@ -25,14 +25,14 @@ data class DeclarationCapabilityFixture(
  * Expected findings concern the capability checker; ordinary schema/filter/strategy checks still
  * apply. Positive declarations are not promises of nonempty responses or runtime filter visibility.
  */
-object DeclarationCapabilityFixtures {
+public object DeclarationCapabilityFixtures {
     // Independent fixture vocabulary: also asserted against actual GenericSourceEngine requests.
-    val requestNames: List<String> = listOf(
+    public val requestNames: List<String> = listOf(
         "baseUrl", "imageBase", "page", "pageOffset", "query", "queryEncoded", "queryJson",
         "itemUrl", "chapterUrl", "id",
     )
 
-    val seededRequestNames: SourceConfig = source(
+    public val seededRequestNames: SourceConfig = source(
         endpoints = listOf("home", "featured", "search", "details", "chapters", "pages").associateWith { verb ->
             EndpointSpec(
                 url = "{baseUrl}/$verb",
@@ -44,7 +44,7 @@ object DeclarationCapabilityFixtures {
         },
     ).copy(pagination = PaginationSpec(start = 7))
 
-    val conditionalPlaceholder: SourceConfig = source(
+    public val conditionalPlaceholder: SourceConfig = source(
         endpoints = mapOf("search" to EndpointSpec("{baseUrl}/{category}", format = "json")),
         filters = listOf(
             FilterDefinition("advanced", "Advanced", "toggle", default = "false", request = FilterRequestSpec("query", "advanced")),
@@ -55,7 +55,7 @@ object DeclarationCapabilityFixtures {
         ),
     )
 
-    val cases: List<DeclarationCapabilityFixture> = buildList {
+    public val cases: List<DeclarationCapabilityFixture> = buildList {
         fun accept(id: String, source: SourceConfig, note: String = "") {
             add(DeclarationCapabilityFixture(id, source, note = note))
         }

@@ -22,12 +22,12 @@ import me.manga.kira.source.engine.internal.Templates
  *
  * Errors are collected (not fail-fast) and keyed by api so a whole batch can be diagnosed at once.
  */
-class DefaultSourceConfigValidator(
+public class DefaultSourceConfigValidator(
     private val strategies: StrategyRegistry,
 ) : SourceConfigValidator {
     private val declarationCapabilities = SourceDeclarationCapabilities(strategies)
 
-    override fun validate(document: SourceConfigDocument): ValidationResult {
+    public override fun validate(document: SourceConfigDocument): ValidationResult {
         val errors = mutableListOf<String>()
 
         if (document.schemaVersion != SUPPORTED_SCHEMA_VERSION) {
@@ -712,9 +712,9 @@ class DefaultSourceConfigValidator(
         return HttpDestination.parse("https://$host") != null
     }
 
-    companion object {
+    public companion object {
         /** The only schema major this build understands. Bumped only on incompatible model changes. */
-        const val SUPPORTED_SCHEMA_VERSION = 1
+        public const val SUPPORTED_SCHEMA_VERSION: Int = 1
         internal const val MAX_SOURCES = 512
         internal const val MAX_COLLECTION_ENTRIES = 256
         internal const val MAX_FILTERS = 128

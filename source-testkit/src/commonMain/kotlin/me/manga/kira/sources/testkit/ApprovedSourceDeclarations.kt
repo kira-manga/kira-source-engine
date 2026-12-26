@@ -11,7 +11,7 @@ package me.manga.kira.sources.testkit
  * This is a validation fixture, not an activated catalog or a canonical JSON byte-identity claim.
  * Future consumer gates must use their effective parser dependencies and the same candidate Engine.
  */
-const val APPROVED_BUNDLE_REVISION_6_JSON: String = """
+public const val APPROVED_BUNDLE_REVISION_6_JSON: String = """
 {
   "schemaVersion": 1,
   "revision": 6,

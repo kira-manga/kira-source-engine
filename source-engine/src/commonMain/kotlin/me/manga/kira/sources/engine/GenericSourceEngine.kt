@@ -67,7 +67,7 @@ import me.manga.kira.source.engine.internal.UrlEncode
  * is stored, and threaded explicitly through request preparation and extraction so concurrent
  * calls on the same engine instance cannot interfere with each other.
  */
-class GenericSourceEngine(
+public class GenericSourceEngine(
     private val config: SourceConfig,
     private val http: SourceTransport,
     private val headerStore: SourceHeaderProvider,
@@ -77,7 +77,7 @@ class GenericSourceEngine(
     private val sessionCryptography: SourceSessionCryptography? = null,
 ) : SourceEngine {
 
-    override val api: String = config.api
+    public override val api: String = config.api
 
     private val staticHeaders = config.headers.toMap()
     private val headerPolicy = SourceHeaderPolicy(config.baseUrl, config.imageBase, config.trustedHosts)
@@ -110,11 +110,11 @@ class GenericSourceEngine(
         return live ?: config.baseUrl
     }
 
-    override suspend fun home(page: Int): SourceEngineResult<List<SourceListItem>> = withFailureBoundary {
+    public override suspend fun home(page: Int): SourceEngineResult<List<SourceListItem>> = withFailureBoundary {
         fetchList("home", page, query = "", map = ::homeFeedItemFrom)
     }
 
-    override suspend fun featured(page: Int): SourceEngineResult<List<SourceFeaturedItem>> = withFailureBoundary {
+    public override suspend fun featured(page: Int): SourceEngineResult<List<SourceFeaturedItem>> = withFailureBoundary {
         // Home-only declarations are valid; absence of the optional carousel is not a feed error.
         if (config.endpoints["featured"] == null) return@withFailureBoundary SourceEngineResult.Success(emptyList())
         when (val result = fetchList("featured", page, query = "", map = ::featuredFrom)) {
@@ -125,7 +125,7 @@ class GenericSourceEngine(
         }
     }
 
-    override suspend fun search(
+    public override suspend fun search(
         query: String,
         page: Int,
         filters: SourceFilterSelections,
@@ -133,7 +133,7 @@ class GenericSourceEngine(
         fetchList("search", page, query = query, selections = filters, map = ::homeFeedItemFrom)
     }
 
-    override suspend fun details(manga: SourceMangaRef): SourceEngineResult<SourceDetails> = withFailureBoundary {
+    public override suspend fun details(manga: SourceMangaRef): SourceEngineResult<SourceDetails> = withFailureBoundary {
         val endpoint = config.endpoints["details"]
             ?: return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("endpoint:details"))
         val baseUrl = resolveEffectiveBaseUrl()
@@ -167,7 +167,7 @@ class GenericSourceEngine(
         }
     }
 
-    override suspend fun pages(
+    public override suspend fun pages(
         manga: SourceMangaRef,
         chapter: SourceChapter,
     ): SourceEngineResult<List<SourcePage>> = withFailureBoundary {

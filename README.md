@@ -281,16 +281,13 @@ For an admitted canonical integration commit, the candidate-only recipe is delib
    and action outputs are retained outside the sealed tar, including the run step summary;
    the tar is never rewritten to contain its own receipt.
 
-The macOS producer now admits the reviewed Kotlin 2.2.21 authenticated-source libffi
-bootstrap on an **actual Darwin ARM64** host. `ci-bootstrap` first checks fresh committed
-inputs, all five reviewed helper hashes and the exact run-owned private runtime, with no
-ambient native overrides. After prepare, `ci-start`, `ci-check` and both `pack` boundaries
-admit only the exact derived native-home/cache-off `GRADLE_OPTS` and re-run the helper's
-local profile/isolation verification. Stable provenance is included in before/after equality;
-only the helper's increasing verification counter is excluded. General environment and Linux
-intake guards remain unchanged. Owned helper cleanup preserves its provenance in diagnostics,
-including failed production. This adds no SDK install/alias, prebuilt checksum waiver, cache
-restore, release authority or remote writer; hosted canonical production is still a separate gate.
+The Linux (`ubuntu-24.04`) producer admits the pinned `ios-linux/darwinkit` Kotlin/Native
+Linux-to-Apple overlay on an **actual Linux X64** host (zero `macos-*` runners). `ci-bootstrap`
+first checks fresh committed inputs, all three reviewed DarwinKit helper scripts, and the exact
+run-owned private runtime, with no ambient native overrides. After preparation, `ci-start`,
+`ci-check`, and `pack` verify the staged overlay under `$RUNNER_TEMP` (outside the checkout) and
+retain stable overlay digests across phase boundaries. General environment and intake guards remain
+unchanged, and temporary Apple SDK inputs are always scrubbed in cleanup.
 
 A separate lightweight `attest` job is conditioned on successful eligible production and the
 same exact trusted source/workflow/ref. It downloads **only the producer's artifact ID**,
@@ -635,8 +632,8 @@ stripped from the sealed producer model. A new same-source export is required af
 
 The trusted caller runs both fresh native-attested publisher APIs **before** generated roots
 exist, then restores only admitted raw files into the fixed input directory. It reuses the
-qualified authenticated libffi bootstrap/private native profile and original native Gradle
-uploader; it does not rebuild/relabel the admitted binaries or introduce another uploader.
+pinned Linux DarwinKit overlay profile and original native Gradle uploader; it does not
+rebuild/relabel the admitted binaries or introduce another uploader.
 The whole selected package inventory, repository association, active/deleted version lists
 and authenticated Maven observations must agree on an unused candidate. A Maven404 alone
 is never absence authority. Backend preview or source tests do not establish real package
