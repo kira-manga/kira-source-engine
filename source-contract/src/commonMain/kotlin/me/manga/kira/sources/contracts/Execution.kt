@@ -12,128 +12,128 @@ import kotlinx.datetime.LocalDate
  * bounded GET redirects and header selection before each hop; POST bodies must not be redirected.
  * An adapter that silently follows redirects violates this contract even if it reports finalUrl.
  */
-fun interface SourceTransport {
-    suspend fun execute(request: SourceRequest): SourceResponse
+public fun interface SourceTransport {
+    public suspend fun execute(request: SourceRequest): SourceResponse
 }
 
-enum class SourceHttpMethod {
+public enum class SourceHttpMethod {
     GET,
     POST_FORM,
     POST_JSON,
 }
 
-data class SourceRequest(
-    val url: String,
-    val method: SourceHttpMethod = SourceHttpMethod.GET,
-    val headers: Map<String, String> = emptyMap(),
-    val formBody: List<Pair<String, String>>? = null,
-    val jsonBody: String? = null,
+public data class SourceRequest(
+    public val url: String,
+    public val method: SourceHttpMethod = SourceHttpMethod.GET,
+    public val headers: Map<String, String> = emptyMap(),
+    public val formBody: List<Pair<String, String>>? = null,
+    public val jsonBody: String? = null,
 )
 
-data class SourceResponse(
-    val status: Int,
-    val body: String,
+public data class SourceResponse(
+    public val status: Int,
+    public val body: String,
     /** Expose Location only for a single unambiguous field value; never comma-join duplicate values. */
-    val headers: Map<String, String> = emptyMap(),
+    public val headers: Map<String, String> = emptyMap(),
     /** Observational metadata only: never permission to send headers or proof of a safe redirect. */
-    val finalUrl: String? = null,
+    public val finalUrl: String? = null,
 )
 
-fun interface SourceHeaderProvider {
-    suspend fun headersFor(api: String): Map<String, String>
+public fun interface SourceHeaderProvider {
+    public suspend fun headersFor(api: String): Map<String, String>
 }
 
-fun interface SourceBaseUrlProvider {
-    suspend fun baseUrlFor(api: String): String?
+public fun interface SourceBaseUrlProvider {
+    public suspend fun baseUrlFor(api: String): String?
 }
 
-fun interface SourceChallengeListener {
-    fun onChallenge(api: String, url: String)
+public fun interface SourceChallengeListener {
+    public fun onChallenge(api: String, url: String)
 }
 
-data class SourceFilterSelections(
-    val byId: Map<String, List<String>> = emptyMap(),
+public data class SourceFilterSelections(
+    public val byId: Map<String, List<String>> = emptyMap(),
 ) {
-    companion object {
-        val EMPTY = SourceFilterSelections()
+    public companion object {
+        public val EMPTY: SourceFilterSelections = SourceFilterSelections()
     }
 }
 
-sealed interface SourceEngineResult<out T> {
-    data class Success<T>(val value: T) : SourceEngineResult<T>
+public sealed interface SourceEngineResult<out T> {
+    public data class Success<T>(public val value: T) : SourceEngineResult<T>
 
-    data class Failure(val error: SourceEngineError) : SourceEngineResult<Nothing>
+    public data class Failure(public val error: SourceEngineError) : SourceEngineResult<Nothing>
 }
 
-sealed interface SourceEngineError {
-    data class Required(val field: String) : SourceEngineError
+public sealed interface SourceEngineError {
+    public data class Required(public val field: String) : SourceEngineError
 
-    data class Http(val status: Int) : SourceEngineError
+    public data class Http(public val status: Int) : SourceEngineError
 
-    data object NoConnectivity : SourceEngineError
+    public data object NoConnectivity : SourceEngineError
 
-    data object Timeout : SourceEngineError
+    public data object Timeout : SourceEngineError
 
-    data object InvalidResponse : SourceEngineError
+    public data object InvalidResponse : SourceEngineError
 
-    data class Unexpected(val category: String) : SourceEngineError
+    public data class Unexpected(public val category: String) : SourceEngineError
 }
 
-data class SourceListItem(
-    val api: String,
-    val language: String,
-    val title: String,
-    val url: String,
-    val coverUrl: String,
-    val rating: Int?,
-    val genres: List<String>,
-    val recentChapters: List<SourceChapterRef> = emptyList(),
+public data class SourceListItem(
+    public val api: String,
+    public val language: String,
+    public val title: String,
+    public val url: String,
+    public val coverUrl: String,
+    public val rating: Int?,
+    public val genres: List<String>,
+    public val recentChapters: List<SourceChapterRef> = emptyList(),
 )
 
-data class SourceChapterRef(
-    val number: String,
-    val url: String,
+public data class SourceChapterRef(
+    public val number: String,
+    public val url: String,
 )
 
-data class SourceFeaturedItem(
-    val api: String,
-    val language: String,
-    val title: String,
-    val url: String,
-    val coverUrl: String,
+public data class SourceFeaturedItem(
+    public val api: String,
+    public val language: String,
+    public val title: String,
+    public val url: String,
+    public val coverUrl: String,
 )
 
-data class SourceMangaRef(
-    val api: String,
-    val language: String,
-    val title: String,
-    val url: String,
-    val coverUrl: String,
+public data class SourceMangaRef(
+    public val api: String,
+    public val language: String,
+    public val title: String,
+    public val url: String,
+    public val coverUrl: String,
 )
 
-data class SourceDetails(
-    val api: String,
-    val language: String,
-    val title: String,
-    val url: String,
-    val coverUrl: String,
-    val description: String,
-    val author: String,
-    val rating: String,
-    val status: String,
-    val genres: List<String>,
-    val chapters: List<SourceChapter>,
+public data class SourceDetails(
+    public val api: String,
+    public val language: String,
+    public val title: String,
+    public val url: String,
+    public val coverUrl: String,
+    public val description: String,
+    public val author: String,
+    public val rating: String,
+    public val status: String,
+    public val genres: List<String>,
+    public val chapters: List<SourceChapter>,
 )
 
-data class SourceChapter(
-    val number: String,
-    val name: String,
-    val url: String,
-    val date: LocalDate?,
+public data class SourceChapter(
+    public val number: String,
+    public val name: String,
+    public val url: String,
+    public val date: LocalDate?,
 )
 
-data class SourcePage(
-    val url: String,
+public data class SourcePage(
+    public val url: String,
     /** Selected for this exact URL. A downstream fetcher must independently confine any redirects. */
-    val headers: Map<String, String> = emptyMap(),
+    public val headers: Map<String, String> = emptyMap(),
 )

@@ -15,7 +15,7 @@ import kotlinx.serialization.Serializable
  * that reference unknown strategies or omit required endpoints/fields.
  */
 @Serializable
-data class SourceConfigDocument(
+public data class SourceConfigDocument(
     /** Bumped when the document shape changes incompatibly; the validator refuses unknown majors. */
     val schemaVersion: Int,
     /** ISO-8601 timestamp the document was produced (provenance only; not trusted for ordering). */
@@ -32,7 +32,7 @@ data class SourceConfigDocument(
  * engine values, but a v2 manifest containing one is rejected and no adapter is created.
  */
 @Serializable
-data class SourceConfig(
+public data class SourceConfig(
     val api: String,
     val language: String,
     val displayName: String = api,
@@ -136,7 +136,7 @@ data class SourceConfig(
  * only the stable string key, never a generated Kotlin resource identifier.
  */
 @Serializable
-data class IconSpec(
+public data class IconSpec(
     /** Key into the packaged-drawable registry (`[a-z0-9_]{1,64}`), or empty for none. */
     val resourceKey: String = "",
     /** Absolute HTTPS icon URL, or empty for none. Rejected at validation unless https. */
@@ -151,7 +151,7 @@ data class IconSpec(
  * grow into.
  */
 @Serializable
-data class PaginationSpec(
+public data class PaginationSpec(
     val type: String = "page-number",
     val param: String = "page",
     val start: Int = 1,
@@ -166,7 +166,7 @@ data class PaginationSpec(
  * selector matching each item element.
  */
 @Serializable
-data class EndpointSpec(
+public data class EndpointSpec(
     val url: String,
     val method: String = "get",
     /**
@@ -215,7 +215,7 @@ data class EndpointSpec(
  * the item; [op] compares it; [mode] decides whether a match keeps (`include`) or drops (`exclude`) the item.
  */
 @Serializable
-data class FilterSpec(
+public data class FilterSpec(
     val path: String,
     /** `equals` | `notEquals` | `contains` | `notNull` | `isNull`. */
     val op: String,
@@ -236,7 +236,7 @@ data class FilterSpec(
  * release is mapped; `root:` vars then refer to its containing group, never a first-release shortcut.
  */
 @Serializable
-data class FieldSpec(
+public data class FieldSpec(
     val path: String = "",
     val selector: String = "",
     val attr: String = "text",
@@ -260,7 +260,7 @@ data class FieldSpec(
 
 /** A single named transform step. [fn] names a generic transform in the engine's registry. */
 @Serializable
-data class TransformSpec(
+public data class TransformSpec(
     val fn: String,
     val args: Map<String, String> = emptyMap(),
     val list: List<String> = emptyList(),
@@ -275,7 +275,7 @@ data class TransformSpec(
  * deterministic composition algorithm in the engine (`FilterRequestComposer`).
  */
 @Serializable
-data class FilterDefinition(
+public data class FilterDefinition(
     /** Stable identity, `[a-z0-9_]{1,64}`. Renaming a shipped id is a retire + re-add. */
     val id: String,
     /** Display label (required non-blank). Standard ids may be re-titled by localized UI headers. */
@@ -305,7 +305,7 @@ data class FilterDefinition(
 
 /** One selectable option. [value] is the backend value that reaches the request; stable like an id. */
 @Serializable
-data class FilterOptionSpec(
+public data class FilterOptionSpec(
     val value: String,
     /** Display label; defaults to [value]. */
     val label: String = "",
@@ -318,7 +318,7 @@ data class FilterOptionSpec(
  * to the appending targets).
  */
 @Serializable
-data class FilterRequestSpec(
+public data class FilterRequestSpec(
     /** `"query"` | `"path"` | `"form"` | `"header"` | `"body-json"`. */
     val target: String,
     /**
@@ -343,7 +343,7 @@ data class FilterRequestSpec(
 
 /** Visibility condition: holds when the referenced filter's effective value intersects [anyOf]. */
 @Serializable
-data class FilterConditionSpec(
+public data class FilterConditionSpec(
     val filter: String,
     val anyOf: List<String>,
 )

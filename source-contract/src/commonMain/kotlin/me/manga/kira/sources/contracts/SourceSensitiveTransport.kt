@@ -7,6 +7,6 @@ package me.manga.kira.source.contracts
  * one hop/attempt, honor cancellation, and enforce [maxResponseBytes] while reading, before creating
  * the response String. Caller-owned session headers must never be retained or forwarded elsewhere.
  */
-fun interface SourceSensitiveTransport {
-    suspend fun execute(request: SourceRequest, maxResponseBytes: Int): SourceResponse
+public fun interface SourceSensitiveTransport {
+    public suspend fun execute(request: SourceRequest, maxResponseBytes: Int): SourceResponse
 }

@@ -12,12 +12,12 @@ package me.manga.kira.source.contracts
  * dispatch; `:sources:contracts` exposes only the query surface so `:data` can validate without
  * depending on execution.
  */
-interface StrategyRegistry {
-    fun hasTransform(name: String): Boolean
+public interface StrategyRegistry {
+    public fun hasTransform(name: String): Boolean
 
-    fun hasImageStrategy(name: String): Boolean
+    public fun hasImageStrategy(name: String): Boolean
 
-    fun hasDateStrategy(name: String): Boolean
+    public fun hasDateStrategy(name: String): Boolean
 
-    fun hasPagination(name: String): Boolean
+    public fun hasPagination(name: String): Boolean
 }

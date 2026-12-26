@@ -10,7 +10,7 @@ import me.manga.kira.source.engine.internal.Transforms
  * config can never introduce new executable behavior. Extending the engine = adding a strategy here
  * (and its implementation); configs then reference it by name.
  */
-class DefaultStrategyRegistry : StrategyRegistry {
+public class DefaultStrategyRegistry : StrategyRegistry {
 
     // Stage-0 image extraction is expressed via FieldSpec.attr / lazyAttrChain (both consumed by the
     // engine), NOT via a named image strategy. The set is intentionally empty so the validator REJECTS
@@ -21,11 +21,11 @@ class DefaultStrategyRegistry : StrategyRegistry {
 
     private val pagination = setOf("page-number")
 
-    override fun hasTransform(name: String): Boolean = name in Transforms.NAMES
+    public override fun hasTransform(name: String): Boolean = name in Transforms.NAMES
 
-    override fun hasImageStrategy(name: String): Boolean = name in image
+    public override fun hasImageStrategy(name: String): Boolean = name in image
 
-    override fun hasDateStrategy(name: String): Boolean = name in DateStrategies.NAMES
+    public override fun hasDateStrategy(name: String): Boolean = name in DateStrategies.NAMES
 
-    override fun hasPagination(name: String): Boolean = name in pagination
+    public override fun hasPagination(name: String): Boolean = name in pagination
 }

@@ -184,12 +184,12 @@ jobs:
           dk_dir="$RUNNER_TEMP/darwinkit-repo"
           rm -rf -- "$dk_dir"
           git init -q "$dk_dir"
-          git -C "$dk_dir" fetch --depth 1 https://github.com/ios-linux/darwinkit.git 17d4155f1be9043c0e4f6b07ebeb45ac95ad543d
+          git -C "$dk_dir" fetch --depth 1 https://github.com/ios-linux/darwinkit.git 8eff66f98f3f122127773d86699d004a95bf9f54
           git -C "$dk_dir" checkout -q --detach FETCH_HEAD
-          [[ "$(git -C "$dk_dir" rev-parse HEAD)" == "17d4155f1be9043c0e4f6b07ebeb45ac95ad543d" ]]
+          [[ "$(git -C "$dk_dir" rev-parse HEAD)" == "8eff66f98f3f122127773d86699d004a95bf9f54" ]]
           printf 'DARWINKIT_DIR=%s\n' "$dk_dir" >> "$GITHUB_ENV"
       - name: Set up DarwinKit toolchain (LLVM 18)
-        uses: ios-linux/darwinkit/actions/setup-toolchain@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        uses: ios-linux/darwinkit/actions/setup-toolchain@8eff66f98f3f122127773d86699d004a95bf9f54 # v1.2.3
         with:
           install_xtool: 'false'
           install_x86sim: 'false'
@@ -200,7 +200,7 @@ jobs:
           DARWINKIT_GHCR_TOKEN: ${{ secrets.DARWINKIT_GHCR_TOKEN }}
         run: bash scripts/darwinkit/stage-apple-sdk-ghcr.sh
       - name: Set up Apple SDK cross-compilation environment
-        uses: ios-linux/darwinkit/actions/setup-apple-sdk@17d4155f1be9043c0e4f6b07ebeb45ac95ad543d # v1.1.11
+        uses: ios-linux/darwinkit/actions/setup-apple-sdk@8eff66f98f3f122127773d86699d004a95bf9f54 # v1.2.3
         with:
           platform: all
           sdk_mode: xcode-archive

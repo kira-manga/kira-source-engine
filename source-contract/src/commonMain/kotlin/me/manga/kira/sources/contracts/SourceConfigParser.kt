@@ -8,16 +8,16 @@ import me.manga.kira.source.contracts.model.SourceConfigDocument
  * Compatibility parser for trusted bundled/cached source JSON. Strict administrative authoring and
  * canonicalization remain backend responsibilities.
  */
-object SourceConfigParser {
+public object SourceConfigParser {
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
     }
 
-    fun parse(raw: String): SourceEngineResult<SourceConfigDocument> =
+    public fun parse(raw: String): SourceEngineResult<SourceConfigDocument> =
         decode { json.decodeFromString(SourceConfigDocument.serializer(), raw) }
 
-    fun parseSource(raw: String): SourceEngineResult<SourceConfig> =
+    public fun parseSource(raw: String): SourceEngineResult<SourceConfig> =
         decode { json.decodeFromString(SourceConfig.serializer(), raw) }
 
     private inline fun <T> decode(block: () -> T): SourceEngineResult<T> =

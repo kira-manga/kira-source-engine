@@ -9,8 +9,8 @@ import me.manga.kira.source.contracts.model.SourceConfigDocument
  * build ships. A document that fails validation is rejected wholesale and the previous good document
  * (cached, else bundled) stays active.
  */
-interface SourceConfigValidator {
-    fun validate(document: SourceConfigDocument): ValidationResult
+public interface SourceConfigValidator {
+    public fun validate(document: SourceConfigDocument): ValidationResult
 }
 
 /**
@@ -21,14 +21,14 @@ interface SourceConfigValidator {
  * when any error exists. No per-source drop or tier merge is implemented; the complete previous
  * tier remains active.
  */
-data class ValidationResult(
-    val isValid: Boolean,
-    val errors: List<String> = emptyList(),
+public data class ValidationResult(
+    public val isValid: Boolean,
+    public val errors: List<String> = emptyList(),
 ) {
-    companion object {
-        val OK = ValidationResult(isValid = true)
+    public companion object {
+        public val OK: ValidationResult = ValidationResult(isValid = true)
 
-        fun failed(errors: List<String>): ValidationResult =
+        public fun failed(errors: List<String>): ValidationResult =
             ValidationResult(isValid = false, errors = errors)
     }
 }

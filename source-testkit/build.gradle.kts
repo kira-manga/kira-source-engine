@@ -9,7 +9,13 @@ plugins {
     `maven-publish`
 }
 
+val enableLinuxX64Test =
+    providers.gradleProperty("kiraEnableLinuxX64Test").map(String::toBoolean).getOrElse(false) &&
+        !providers.gradleProperty("kiraPublicationMode").isPresent
+
 kotlin {
+    explicitApi()
+
     compilerOptions {
         languageVersion.set(KotlinVersion.KOTLIN_2_2)
         apiVersion.set(KotlinVersion.KOTLIN_2_2)
@@ -28,16 +34,22 @@ kotlin {
         compilerOptions {
             apiVersion.set(KotlinVersion.KOTLIN_2_2)
             languageVersion.set(KotlinVersion.KOTLIN_2_2)
+            jvmTarget.set(JvmTarget.JVM_11)
+            freeCompilerArgs.add("-Xjdk-release=11")
         }
     }
     iosArm64()
     iosSimulatorArm64()
+    if (enableLinuxX64Test) {
+        linuxX64()
+    }
     applyDefaultHierarchyTemplate()
 
     sourceSets {
         commonMain.dependencies {
             api(project(":source-contract"))
             api(project(":source-engine"))
+            implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.serialization.json)
         }
         commonTest.dependencies {
