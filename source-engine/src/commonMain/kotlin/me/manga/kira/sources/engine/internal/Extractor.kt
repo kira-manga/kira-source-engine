@@ -143,11 +143,15 @@ internal class HtmlItemScope(
         return selectAll(selector).map { HtmlItemScope(it, plans) }
     }
 
-    private fun selectFirst(selector: String): Element? =
-        plans.cssEvaluators[selector]?.let { element.selectFirst(it) } ?: element.selectFirst(selector)
+    private fun selectFirst(selector: String): Element? {
+        val evaluator = plans.cssEvaluators[selector]
+        return if (evaluator != null) element.selectFirst(evaluator) else element.selectFirst(selector)
+    }
 
-    private fun selectAll(selector: String): List<Element> =
-        plans.cssEvaluators[selector]?.let { element.select(it) } ?: element.select(selector)
+    private fun selectAll(selector: String): List<Element> {
+        val evaluator = plans.cssEvaluators[selector]
+        return if (evaluator != null) element.select(evaluator) else element.select(selector)
+    }
 
     private fun attrOf(el: Element?, attr: String): String? = when (attr) {
         "", "text" -> el?.text()
@@ -269,16 +273,23 @@ internal object Extractor {
             var selfClosing = false
             var tagEnd = -1
             while (cursor < len) {
+                val iterStart = cursor
                 while (cursor < len && body[cursor].isWhitespace()) cursor++
                 if (cursor >= len) return null
                 if (body[cursor] == '>') {
                     tagEnd = cursor
                     break
                 }
-                if (body[cursor] == '/' && cursor + 1 < len && body[cursor + 1] == '>') {
-                    selfClosing = true
-                    tagEnd = cursor + 1
-                    break
+                if (body[cursor] == '/') {
+                    if (cursor + 1 < len && body[cursor + 1] == '>') {
+                        selfClosing = true
+                        tagEnd = cursor + 1
+                        break
+                    }
+                    // Stray '/' inside an opening tag (HTML5 treats '/' between attributes as a
+                    // separator); advance past it so scanning always makes strict forward progress.
+                    cursor++
+                    continue
                 }
                 val nameStart = cursor
                 while (cursor < len && !body[cursor].isWhitespace() && body[cursor] != '=' && body[cursor] != '>' && body[cursor] != '/') {
@@ -307,6 +318,7 @@ internal object Extractor {
                 if (attrName.equals("id", ignoreCase = true) && attrValue == id) {
                     matchedId = true
                 }
+                if (cursor <= iterStart) return null
             }
             if (tagEnd < 0) return null
             if (selfClosing) {

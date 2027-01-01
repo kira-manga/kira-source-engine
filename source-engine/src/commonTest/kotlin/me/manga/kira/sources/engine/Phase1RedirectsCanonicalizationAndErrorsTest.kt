@@ -189,6 +189,18 @@ class Phase1RedirectsCanonicalizationAndErrorsTest {
         val result = GenericSourceEngine(baseConfig(), http, FakeHeaderStore()).home(1)
         assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), result)
         assertEquals(listOf("https://api.test/home", "https://api.test/step-b"), requests.map { it.url })
+
+        // Case-variant / default-port self-loop also fails fast on hop 1.
+        val caseLoopReqs = mutableListOf<SourceRequest>()
+        val caseLoopHttp = SourceTransport { req ->
+            caseLoopReqs += req
+            SourceResponse(302, "", mapOf("Location" to "HTTPS://API.TEST:443/home"))
+        }
+        assertEquals(
+            SourceEngineResult.Failure(SourceEngineError.InvalidResponse),
+            GenericSourceEngine(baseConfig(), caseLoopHttp, FakeHeaderStore()).home(1),
+        )
+        assertEquals(1, caseLoopReqs.size)
     }
 
     @Test

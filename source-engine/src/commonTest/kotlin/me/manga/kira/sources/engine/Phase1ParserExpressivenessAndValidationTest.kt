@@ -183,6 +183,46 @@ class Phase1ParserExpressivenessAndValidationTest {
     }
 
     @Test
+    fun fast_script_json_scanner_terminates_cleanly_on_stray_slashes_in_opening_tags() = runTest {
+        val cfg = SourceConfig(
+            api = "script-slash",
+            language = "en",
+            baseUrl = "https://next.test",
+            engine = "generic",
+            usesCapturedHeaders = false,
+            endpoints = mapOf(
+                "home" to EndpointSpec(
+                    url = "{baseUrl}/home",
+                    format = "script-json",
+                    root = "items",
+                ),
+            ),
+            fields = mapOf(
+                "item.title" to FieldSpec(path = "title"),
+                "item.url" to FieldSpec(path = "url"),
+            ),
+        )
+
+        val cases = listOf(
+            """<html><head><script / async id="__NEXT_DATA__">{"items":[{"title":"SlashAsync","url":"/1"}]}</script></head></html>""" to "SlashAsync",
+            """<html><head><script a/b id="__NEXT_DATA__">{"items":[{"title":"SlashAttr","url":"/2"}]}</script></head></html>""" to "SlashAttr",
+            """<html><head><script / / / >var x=1;</script><script id="__NEXT_DATA__" / async>{"items":[{"title":"AfterStray","url":"/3"}]}</script></head></html>""" to "AfterStray",
+        )
+        for ((html, expectedTitle) in cases) {
+            val items = GenericSourceEngine(cfg, SourceTransport { SourceResponse(200, html) }, FakeHeaderStore()).home(1).valueOrFail()
+            assertEquals(listOf(expectedTitle), items.map { it.title }, html)
+        }
+
+        // Unclosed tag with stray slash terminates cleanly and fails closed with InvalidResponse.
+        val unclosed = GenericSourceEngine(
+            cfg,
+            SourceTransport { SourceResponse(200, """<html><script / async id="__NEXT_DATA__" """) },
+            FakeHeaderStore(),
+        ).home(1)
+        assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), unclosed)
+    }
+
+    @Test
     fun filter_options_limit_raised_to_1024_while_preserving_complexity_cap() {
         fun makeSource(optionCount: Int) = SourceConfig(
             api = "ManyGenres",

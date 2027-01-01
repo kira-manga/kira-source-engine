@@ -531,7 +531,7 @@ public class GenericSourceEngine(
         val maxSends = if (isGet) MAX_GET_SENDS else MAX_POST_REDIRECTS + 1
         val visited = HashSet<String>()
         var destination = initialDestination
-        visited.add(destination.url)
+        visited.add(visitedKey(destination))
 
         repeat(maxSends) {
             currentCoroutineContext().ensureActive()
@@ -581,13 +581,21 @@ public class GenericSourceEngine(
                     return SourceEngineResult.Failure(SourceEngineError.Http(response.status))
                 }
             }
-            // Fail fast on redirect loops (self-loop or cycle) instead of burning the hop budget.
-            if (!visited.add(next.url)) {
+            // Fail fast on redirect loops (self-loop, case-variant host loop, or cycle) instead of burning the hop budget.
+            if (!visited.add(visitedKey(next))) {
                 return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
             }
             destination = next
         }
         return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+    }
+
+    private fun visitedKey(destination: HttpDestination): String {
+        val originPrefix = destination.originUrl()?.trimEnd('/')
+            ?: "${destination.scheme}://${destination.host.asciiLowercase()}"
+        val querySuffix = destination.query?.let { "?$it" }.orEmpty()
+        val fragmentSuffix = destination.fragment?.let { "#$it" }.orEmpty()
+        return "$originPrefix${destination.path}$querySuffix$fragmentSuffix"
     }
 
     /**
