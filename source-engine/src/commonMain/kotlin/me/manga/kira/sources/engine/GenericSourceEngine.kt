@@ -577,7 +577,7 @@ public class GenericSourceEngine(
                 if (!sameOrigin) {
                     return SourceEngineResult.Failure(SourceEngineError.Http(response.status))
                 }
-                if (response.status in setOf(301, 302) && !destination.differsOnlyByTrailingSlash(next)) {
+                if (response.status in POST_TRAILING_SLASH_STATUSES && !destination.differsOnlyByTrailingSlash(next)) {
                     return SourceEngineResult.Failure(SourceEngineError.Http(response.status))
                 }
             }
@@ -971,7 +971,7 @@ public class GenericSourceEngine(
         val initialMaxPage = firstPageResult.state.maxPage
         if (initialMaxPage != null) {
             // Bounded parallel pagination when the widget exposes a numeric maxPage.
-            var maxPage = initialMaxPage
+            var maxPage: Int = initialMaxPage
             var nextPage = startPage + 1
             var lastHasNext = firstPageResult.state.hasNext
             while (nextPage <= minOf(maxPage, lastAllowedPage)) {
@@ -1383,6 +1383,7 @@ public class GenericSourceEngine(
         private const val MAX_ERROR_CAUSE_DEPTH: Int = 8
         private val GET_REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
         private val POST_REDIRECT_STATUSES = setOf(301, 302, 307, 308)
+        private val POST_TRAILING_SLASH_STATUSES = setOf(301, 302)
         private val OFFLINE_EXCEPTION_NAMES = setOf(
             "UnknownHostException",
             "UnresolvedAddressException",
