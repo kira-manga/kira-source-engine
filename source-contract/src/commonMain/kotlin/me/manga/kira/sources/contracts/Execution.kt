@@ -70,6 +70,10 @@ public sealed interface SourceEngineError {
 
     public data class Http(public val status: Int) : SourceEngineError
 
+    public data class Challenge(public val status: Int, public val url: String) : SourceEngineError
+
+    public data class ProtocolUpgradeRequired(public val status: Int = 426) : SourceEngineError
+
     public data object NoConnectivity : SourceEngineError
 
     public data object Timeout : SourceEngineError

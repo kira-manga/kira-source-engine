@@ -127,6 +127,29 @@ public data class SourceConfig(
      * Additive-optional: schemaVersion stays 1 and pre-filter parsers ignore the key.
      */
     val filters: List<FilterDefinition> = emptyList(),
+    /**
+     * Bare ASCII DNS domain suffixes (min 2 labels, e.g. `"mangalik.net"`) authorized for Tier B
+     * public transport headers (`User-Agent`, origin-only `Referer`, `Accept`, etc.) over HTTPS:443
+     * on dot-bounded subdomains or apex matches. NEVER authorizes Tier A credential headers.
+     */
+    val trustedDomainSuffixes: List<String> = emptyList(),
+    /**
+     * Static headers specifically for extracted page images; supports `{baseUrl}` / `{imageBase}`
+     * interpolation and merges over generic source/captured headers before destination filtering.
+     */
+    val imageHeaders: Map<String, String> = emptyMap(),
+    /**
+     * Opt-in default browser transport header policy: `"none"` (default) or `"browser"`. When
+     * `"browser"`, supplies a modern mobile `User-Agent` and origin-only `Referer` on images
+     * unless explicitly overridden case-insensitively by `headers`, `imageHeaders`, or captured headers.
+     */
+    val defaultHeadersPolicy: String = "none",
+    /**
+     * Extra bare hosts belonging to the same logical source identity (e.g. an API host distinct
+     * from the web host) so canonical item/chapter keys remain host-independent. Never grants
+     * header trust or drives URL migration.
+     */
+    val identityHosts: List<String> = emptyList(),
 )
 
 /**
@@ -208,6 +231,12 @@ public data class EndpointSpec(
      * pages return an empty list without IO. False preserves existing template-driven pagination.
      */
     val singlePage: Boolean = false,
+    /** Per-endpoint static headers with `{baseUrl}` / `{imageBase}` interpolation. */
+    val headers: Map<String, String> = emptyMap(),
+    /** Optional case-insensitive body markers that identify an HTTP-200 anti-bot interstitial. */
+    val challengeMarkers: List<String> = emptyList(),
+    /** Starting page number for paginated `chapters` endpoints (default 1). */
+    val pageStart: Int = 1,
 )
 
 /**

@@ -60,9 +60,10 @@ public class DefaultSourceConfigValidator(
         for (source in document.sources) {
             val tag = "source '${source.api}':"
             var complexity =
-                source.headers.size.toLong() + source.endpoints.size + source.fields.size +
-                    source.blacklistGenres.size + source.previousHosts.size +
-                    source.previousImageHosts.size + source.trustedHosts.size + source.filters.size
+                source.headers.size.toLong() + source.imageHeaders.size + source.endpoints.size +
+                    source.fields.size + source.blacklistGenres.size + source.previousHosts.size +
+                    source.previousImageHosts.size + source.trustedHosts.size +
+                    source.trustedDomainSuffixes.size + source.identityHosts.size + source.filters.size
             var valid = true
 
             fun bounded(
@@ -77,19 +78,25 @@ public class DefaultSourceConfigValidator(
             }
 
             bounded("headers", source.headers.size)
+            bounded("imageHeaders", source.imageHeaders.size)
             bounded("endpoints", source.endpoints.size, 16)
             bounded("fields", source.fields.size)
             bounded("blacklistGenres", source.blacklistGenres.size)
             bounded("previousHosts", source.previousHosts.size)
             bounded("previousImageHosts", source.previousImageHosts.size)
             bounded("trustedHosts", source.trustedHosts.size)
+            bounded("trustedDomainSuffixes", source.trustedDomainSuffixes.size)
+            bounded("identityHosts", source.identityHosts.size)
             bounded("filters", source.filters.size, MAX_FILTERS)
 
             source.endpoints.values.take(MAX_COLLECTION_ENTRIES).forEach { endpoint ->
                 bounded("endpoints[].rootDirs", endpoint.rootDirs.size)
                 bounded("endpoints[].formBody", endpoint.formBody.size)
                 bounded("endpoints[].listFilters", endpoint.listFilters.size)
-                complexity += endpoint.rootDirs.size + endpoint.formBody.size + endpoint.listFilters.size
+                bounded("endpoints[].headers", endpoint.headers.size)
+                bounded("endpoints[].challengeMarkers", endpoint.challengeMarkers.size, MAX_CHALLENGE_MARKERS)
+                complexity += endpoint.rootDirs.size + endpoint.formBody.size + endpoint.listFilters.size +
+                    endpoint.headers.size + endpoint.challengeMarkers.size
             }
             source.fields.values.take(MAX_COLLECTION_ENTRIES).forEach { field ->
                 bounded("fields[].fallbackSelectors", field.fallbackSelectors.size)
@@ -104,7 +111,7 @@ public class DefaultSourceConfigValidator(
                 }
             }
             source.filters.take(MAX_FILTERS).forEach { filter ->
-                bounded("filters[].options", filter.options.size)
+                bounded("filters[].options", filter.options.size, MAX_FILTER_OPTIONS)
                 bounded("filters[].defaults", filter.defaults.size)
                 bounded("filters[].visibleWhen", filter.visibleWhen.size)
                 bounded("filters[].appliesTo", filter.appliesTo.size, 16)
@@ -138,7 +145,11 @@ public class DefaultSourceConfigValidator(
         if (source.imageBase.isNotEmpty() && !isValidAbsoluteHttpUrl(source.imageBase)) {
             errors += "$tag imageBase must be an absolute http(s) URL"
         }
-        validateStaticHeaders(source, tag, errors)
+        validateHeaderMap(tag, "headers", source.headers, errors)
+        validateHeaderMap(tag, "imageHeaders", source.imageHeaders, errors)
+        if (source.defaultHeadersPolicy !in SUPPORTED_DEFAULT_HEADER_POLICIES) {
+            errors += "$tag unknown defaultHeadersPolicy '${source.defaultHeadersPolicy}' (expected one of $SUPPORTED_DEFAULT_HEADER_POLICIES)"
+        }
 
         val isGeneric = source.engine == "generic"
         val isLegacy = source.engine == "legacy" || source.engine.startsWith("kotlin:")
@@ -187,6 +198,8 @@ public class DefaultSourceConfigValidator(
         validateHostList(tag, "previousHosts", source.previousHosts, errors)
         validateHostList(tag, "previousImageHosts", source.previousImageHosts, errors)
         validateHostList(tag, "trustedHosts", source.trustedHosts, errors, requireTrustedOrigin = true)
+        validateDomainSuffixList(tag, "trustedDomainSuffixes", source.trustedDomainSuffixes, errors)
+        validateHostList(tag, "identityHosts", source.identityHosts, errors)
         source.icon?.let { validateIcon(it, tag, errors) }
     }
 
@@ -240,12 +253,26 @@ public class DefaultSourceConfigValidator(
             }
             if (spec.format == "dilar-ecies-v16" && (
                     verb != "pages" || spec.method.lowercase() !in setOf("", "get") ||
-                        spec.url != "{baseUrl}/api/chapters/{chapterId}" || source.baseUrl != "https://dilar.tube" ||
+                        spec.url != "{baseUrl}/api/chapters/{chapterId}" ||
+                        !HttpDestination.isValidSignedHttpsOrigin(source.baseUrl) ||
                         source.usesCapturedHeaders || source.headers.isNotEmpty() ||
+                        source.imageHeaders.isNotEmpty() || source.defaultHeadersPolicy != "none" ||
+                        spec.headers.isNotEmpty() ||
                         spec.formBody.isNotEmpty() || spec.jsonBody.isNotEmpty()
                 )
             ) {
                 errors += "$tag encrypted reader requires its compiled HTTPS endpoint and private header-free transport"
+            }
+            if (spec.pageStart < 0) {
+                errors += "$tag endpoint '$verb' pageStart must be non-negative"
+            }
+            validateHeaderMap(tag, "endpoint '$verb' headers", spec.headers, errors)
+            for (marker in spec.challengeMarkers) {
+                if (marker.isBlank()) {
+                    errors += "$tag endpoint '$verb' challengeMarkers must not contain blank entries"
+                } else if (marker.length > MAX_CHALLENGE_MARKER_LENGTH) {
+                    errors += "$tag endpoint '$verb' challengeMarkers entry exceeds maximum length of $MAX_CHALLENGE_MARKER_LENGTH"
+                }
             }
             for (filter in spec.listFilters) {
                 if (filter.op !in SUPPORTED_FILTER_OPS) {
@@ -684,6 +711,19 @@ public class DefaultSourceConfigValidator(
         }
     }
 
+    private fun validateDomainSuffixList(
+        tag: String,
+        field: String,
+        suffixes: List<String>,
+        errors: MutableList<String>,
+    ) {
+        for (suffix in suffixes) {
+            if (!HttpDestination.isValidDomainSuffix(suffix)) {
+                errors += "$tag $field entry '$suffix' must be a bare ASCII DNS domain suffix with at least 2 labels"
+            }
+        }
+    }
+
     private fun isValidAbsoluteHttpUrl(
         url: String,
         requireHttps: Boolean = false,
@@ -693,19 +733,20 @@ public class DefaultSourceConfigValidator(
         return !requireHttps || destination.scheme == "https"
     }
 
-    private fun validateStaticHeaders(
-        source: SourceConfig,
+    private fun validateHeaderMap(
         tag: String,
+        fieldLabel: String,
+        headers: Map<String, String>,
         errors: MutableList<String>,
     ) {
-        for ((name, value) in source.headers) {
+        for ((name, value) in headers) {
             if (!HeaderNamePolicy.isHttpFieldName(name)) {
-                errors += "$tag headers: header name must be a non-empty ASCII HTTP token without whitespace"
+                errors += "$tag $fieldLabel: header name must be a non-empty ASCII HTTP token without whitespace"
             } else if (HeaderNamePolicy.isForbiddenRequestHeader(name)) {
-                errors += "$tag headers: forbidden framing or routing header names are not allowed"
+                errors += "$tag $fieldLabel: forbidden framing or routing header names are not allowed"
             }
             if (!HeaderNamePolicy.isValidHeaderValue(value)) {
-                errors += "$tag headers: header value contains invalid control or non-ASCII characters"
+                errors += "$tag $fieldLabel: header value contains invalid control or non-ASCII characters"
             }
         }
     }
@@ -731,7 +772,10 @@ public class DefaultSourceConfigValidator(
         public const val SUPPORTED_SCHEMA_VERSION: Int = 1
         internal const val MAX_SOURCES = 512
         internal const val MAX_COLLECTION_ENTRIES = 256
+        internal const val MAX_FILTER_OPTIONS = 1024
         internal const val MAX_FILTERS = 128
+        internal const val MAX_CHALLENGE_MARKERS = 16
+        internal const val MAX_CHALLENGE_MARKER_LENGTH = 256
         internal const val MAX_SOURCE_COMPLEXITY = 20_000L
         internal const val MAX_REGEX_PATTERN_LENGTH = 256
 
@@ -740,6 +784,7 @@ public class DefaultSourceConfigValidator(
         // to the enum, and an unknown value must die here, not silently no-op there.
         private val SUPPORTED_SITE_STATES = setOf("WORKING", "UNDER_MAINTENANCE", "STOPPED", "ADULT_18_PLUS")
         private val SUPPORTED_LIFECYCLES = setOf("active", "disabled", "removed")
+        private val SUPPORTED_DEFAULT_HEADER_POLICIES = setOf("none", "browser")
         private val ICON_RESOURCE_KEY = Regex("[a-z0-9_]{1,64}")
 
         // Whitelists mirror the engine's own string handling so a typo in a cached/remote document

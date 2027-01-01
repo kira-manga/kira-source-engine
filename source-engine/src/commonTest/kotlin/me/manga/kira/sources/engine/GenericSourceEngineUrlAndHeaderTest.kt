@@ -413,7 +413,7 @@ class GenericSourceEngineUrlAndHeaderTest {
 
         val challengeHttp = RecordingTransport { SourceResponse(503, """<html><script src="/cdn-cgi/challenge-platform/h/b"></script></html>""") }
         val challengeEngine = GenericSourceEngine(baseConfig(), challengeHttp, FakeHeaderStore(), cloudflare = listener)
-        assertEquals(SourceEngineResult.Failure(SourceEngineError.Http(403)), challengeEngine.home(1))
+        assertEquals(SourceEngineResult.Failure(SourceEngineError.Challenge(503, "https://api.example.com/home")), challengeEngine.home(1))
         assertEquals(listOf("url-header-fixture" to "https://api.example.com/home"), signals)
     }
 
@@ -474,11 +474,11 @@ class GenericSourceEngineUrlAndHeaderTest {
             endpoints = baseConfig().endpoints + ("details" to EndpointSpec("{itemUrl}", format = "json")),
         )
 
-        // Untrusted foreign initial URL does NOT fire onChallenge, while still failing Http(403).
+        // Untrusted foreign initial URL does NOT fire onChallenge, while still failing Challenge(403, url).
         val foreignHttp = RecordingTransport { SourceResponse(403, "Just a moment") }
         val foreignEngine = GenericSourceEngine(config, foreignHttp, FakeHeaderStore(), cloudflare = listener)
         assertEquals(
-            SourceEngineResult.Failure(SourceEngineError.Http(403)),
+            SourceEngineResult.Failure(SourceEngineError.Challenge(403, "https://foreign.test/manga/1")),
             foreignEngine.details(SourceMangaRef("url-header-fixture", "en", "X", "https://foreign.test/manga/1", "")),
         )
         assertTrue(signals.isEmpty())
@@ -492,7 +492,7 @@ class GenericSourceEngineUrlAndHeaderTest {
             cloudflare = listener,
             baseUrlProvider = SourceBaseUrlProvider { "https://mirror.example.com" },
         )
-        assertEquals(SourceEngineResult.Failure(SourceEngineError.Http(403)), mirrorEngine.home(1))
+        assertEquals(SourceEngineResult.Failure(SourceEngineError.Challenge(403, "https://mirror.example.com/home")), mirrorEngine.home(1))
         assertEquals(listOf("url-header-fixture" to "https://mirror.example.com/home"), signals)
     }
 

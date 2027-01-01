@@ -108,12 +108,20 @@ class DilarChapterProtocolTest {
 
     @Test
     fun redirects_and_access_statuses_are_not_replayed_or_reinterpreted() = runTest {
-        for (status in listOf(302, 307, 401, 403, 409, 426, 428, 429)) {
+        for (status in listOf(302, 307, 401, 403, 409, 428, 429)) {
             val harness = Harness(emptyList(), listOf(SourceResponse(status, "denied", mapOf("Location" to "https://other.example/"))))
             assertEquals(SourceEngineResult.Failure(SourceEngineError.Http(status)), engine(harness).pages(manga, chapter))
             assertEquals(1, harness.requests.size)
             assertEquals(1, harness.closed)
         }
+        val upgradeHarness = Harness(emptyList(), listOf(SourceResponse(426, "upgrade required")))
+        assertEquals(
+            SourceEngineResult.Failure(SourceEngineError.ProtocolUpgradeRequired(426)),
+            engine(upgradeHarness).pages(manga, chapter),
+        )
+        assertEquals(1, upgradeHarness.requests.size)
+        assertEquals(1, upgradeHarness.closed)
+
         val harness = Harness(listOf(needsPass), listOf(SourceResponse(200, envelope), SourceResponse(409, "locked")))
         assertEquals(SourceEngineResult.Failure(SourceEngineError.Http(409)), engine(harness).pages(manga, chapter))
         assertEquals(2, harness.requests.size)
@@ -161,10 +169,14 @@ class DilarChapterProtocolTest {
         assertTrue(validator.validate(SourceConfigDocument(1, sources = listOf(config))).isValid)
         val endpoint = config.endpoints.getValue("pages")
         val bad = listOf(
-            config.copy(usesCapturedHeaders = true), config.copy(baseUrl = "https://other.example"),
+            config.copy(usesCapturedHeaders = true), config.copy(baseUrl = "http://dilar.tube"),
+            config.copy(baseUrl = "https://dilar.tube/subpath"),
             config.copy(headers = mapOf("Cookie" to "synthetic")),
+            config.copy(imageHeaders = mapOf("Referer" to "{baseUrl}/")),
+            config.copy(defaultHeadersPolicy = "browser"),
             config.copy(endpoints = config.endpoints + ("home" to endpoint)),
             config.copy(endpoints = config.endpoints + ("pages" to endpoint.copy(url = "https://other.example/42"))),
+            config.copy(endpoints = config.endpoints + ("pages" to endpoint.copy(headers = mapOf("Accept" to "application/json")))),
         )
         assertTrue(bad.all { !validator.validate(SourceConfigDocument(1, sources = listOf(it))).isValid })
         val client = GenericSourceEngine(config, { error("Regular transport must not be used") }, { error("Captured headers must not be read") })

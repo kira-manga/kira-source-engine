@@ -36,12 +36,14 @@ class SourceHeaderPolicyTest {
     }
 
     @Test
-    fun http_base_allows_explicit_http_origins_but_not_an_undeclared_upgrade() {
+    fun http_base_allows_explicit_http_origins_and_strips_tier_a_on_https_upgrade() {
         val policy = SourceHeaderPolicy("http://api.test", "http://img.test:8080", listOf("extra.test"))
         val trusted = listOf("http://api.test/page", "http://api.test:80/page", "http://img.test:8080/page", "https://extra.test/page")
-        val foreign = listOf("https://api.test/page", "http://img.test/page", "http://extra.test/page", "http://other.test/page")
+        val foreign = listOf("http://img.test/page", "http://extra.test/page", "http://other.test/page")
         for (url in trusted) assertEquals(headers, policy.selected(url))
         for (url in foreign) assertEquals(emptyMap(), policy.selected(url))
+        // HTTP:80 -> HTTPS:443 upgrade is Tier B only: strips Tier A credentials and non-URL Referer, keeps Tier B headers.
+        assertEquals(mapOf("X-Fixture" to "synthetic"), policy.selected("https://api.test/page"))
         assertEquals(headers, SourceHeaderPolicy("http://api.test", "https://img.test", emptyList()).selected("https://img.test/page"))
     }
 

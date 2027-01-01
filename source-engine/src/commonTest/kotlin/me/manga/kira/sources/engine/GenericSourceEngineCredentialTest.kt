@@ -106,22 +106,32 @@ class GenericSourceEngineCredentialTest {
     }
 
     @Test
-    fun mixed_json_pages_keep_public_foreign_images_anonymous_and_omit_unsafe_destinations() = runTest {
+    fun mixed_json_pages_keep_public_foreign_images_anonymous_canonicalize_previous_hosts_and_omit_unsafe_destinations() = runTest {
         val trusted = listOf("https://api.test/1.webp", "https://img.test:8443/2.webp", "HTTPS://CDN.API.TEST:443/3.webp")
         val foreign = listOf(
             "https://foreign.test/4.webp", "https://img.test/5.webp", "https://sub.api.test/6.webp",
-            "https://api.test.evil.test/7.webp", "https://old.api.test/8.webp", "https://old.img.test/9.webp",
+            "https://api.test.evil.test/7.webp",
             "http://api.test/10.webp", "https://api.test./11.webp", "https://bücher.test/12.webp",
         )
+        val historical = listOf("https://old.api.test/8.webp", "https://old.img.test/9.webp")
         val unsafe = listOf(
             "https://user@api.test/13.webp", "https://api.test:0/14.webp", "https://api.test\\@foreign.test/15.webp",
             "https://%61pi.test/16.webp", "https://api.test/17.webp\n", "data:image/png,fixture", "javascript:fixture",
         )
-        val http = RecordingTransport { SourceResponse(200, pageBody(trusted + foreign + unsafe)) }
+        val http = RecordingTransport { SourceResponse(200, pageBody(trusted + foreign + historical + unsafe)) }
         var reads = 0
         val pages = GenericSourceEngine(config(), http, SourceHeaderProvider { reads++; captured })
-            .pages(manga(), chapter("https://foreign.test/chapter/1")).valueOrFail()
-        assertEquals(trusted.map { SourcePage(it, merged) } + foreign.map { SourcePage(it) }, pages)
+            .pages(manga(), chapter("https://old.api.test/chapter/1")).valueOrFail()
+        assertEquals(
+            trusted.map { SourcePage(it, merged) } +
+                foreign.map { SourcePage(it) } +
+                listOf(
+                    SourcePage("https://api.test/8.webp", merged),
+                    SourcePage("https://img.test:8443/9.webp", merged),
+                ),
+            pages,
+        )
+        // Direct request to previousHost itself remains anonymous (no credential authority).
         assertEquals(emptyMap(), http.requests.single().headers)
         assertEquals(1, reads)
     }

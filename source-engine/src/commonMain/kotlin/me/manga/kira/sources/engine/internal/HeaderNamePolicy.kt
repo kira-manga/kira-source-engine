@@ -44,4 +44,13 @@ internal object HeaderNamePolicy {
         val lower = name.lowercase()
         return lower in SENSITIVE_NAMES || SENSITIVE_SUBSTRINGS.any { it in lower }
     }
+
+    /**
+     * Tier A credential / secret headers restricted strictly to exact signed credential origins.
+     * Unified with [isSensitive] plus `Cookie` and `Proxy-Authorization`.
+     */
+    fun isCredentialHeader(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower == "cookie" || lower == "proxy-authorization" || isSensitive(name)
+    }
 }

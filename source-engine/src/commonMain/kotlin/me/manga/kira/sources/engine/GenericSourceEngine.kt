@@ -1,14 +1,20 @@
 package me.manga.kira.source.engine
 
+import com.fleeksoft.ksoup.select.Evaluator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.SerializationException
+import me.manga.kira.source.contracts.SourceBaseUrlProvider
+import me.manga.kira.source.contracts.SourceChallengeListener
 import me.manga.kira.source.contracts.SourceChapter
 import me.manga.kira.source.contracts.SourceChapterRef
-import me.manga.kira.source.contracts.SourceChallengeListener
 import me.manga.kira.source.contracts.SourceDetails
 import me.manga.kira.source.contracts.SourceEngine
 import me.manga.kira.source.contracts.SourceEngineError
@@ -16,13 +22,14 @@ import me.manga.kira.source.contracts.SourceEngineResult
 import me.manga.kira.source.contracts.SourceFeaturedItem
 import me.manga.kira.source.contracts.SourceFilterSelections
 import me.manga.kira.source.contracts.SourceHeaderProvider
-import me.manga.kira.source.contracts.SourceBaseUrlProvider
 import me.manga.kira.source.contracts.SourceHttpMethod
 import me.manga.kira.source.contracts.SourceListItem
 import me.manga.kira.source.contracts.SourceMangaRef
 import me.manga.kira.source.contracts.SourcePage
 import me.manga.kira.source.contracts.SourceRequest
 import me.manga.kira.source.contracts.SourceResponse
+import me.manga.kira.source.contracts.SourceSensitiveTransport
+import me.manga.kira.source.contracts.SourceSessionCryptography
 import me.manga.kira.source.contracts.SourceTransport
 import me.manga.kira.source.contracts.isValidSourceBaseUrl
 import me.manga.kira.source.contracts.model.EndpointSpec
@@ -30,23 +37,24 @@ import me.manga.kira.source.contracts.model.FieldSpec
 import me.manga.kira.source.contracts.model.FilterSpec
 import me.manga.kira.source.contracts.model.SourceConfig
 import me.manga.kira.source.contracts.model.TransformSpec
+import me.manga.kira.source.engine.internal.CompiledExtractionPlans
 import me.manga.kira.source.engine.internal.ComposedFilters
 import me.manga.kira.source.engine.internal.DateStrategies
-import me.manga.kira.source.engine.internal.Extractor
 import me.manga.kira.source.engine.internal.DilarChapterProtocol
-import me.manga.kira.source.contracts.SourceSensitiveTransport
-import me.manga.kira.source.contracts.SourceSessionCryptography
+import me.manga.kira.source.engine.internal.Extractor
 import me.manga.kira.source.engine.internal.FilterRequestComposer
 import me.manga.kira.source.engine.internal.HeaderNamePolicy
 import me.manga.kira.source.engine.internal.HttpDestination
 import me.manga.kira.source.engine.internal.HttpReference
 import me.manga.kira.source.engine.internal.ItemScope
 import me.manga.kira.source.engine.internal.JsonEscape
+import me.manga.kira.source.engine.internal.JsonPath
 import me.manga.kira.source.engine.internal.MissingScriptIslandException
 import me.manga.kira.source.engine.internal.SourceHeaderPolicy
 import me.manga.kira.source.engine.internal.Templates
 import me.manga.kira.source.engine.internal.Transforms
 import me.manga.kira.source.engine.internal.UrlEncode
+import me.manga.kira.source.engine.internal.asciiLowercase
 
 /**
  * The one generic source implementation. It satisfies [SourceEngine] for ANY source whose
@@ -59,8 +67,8 @@ import me.manga.kira.source.engine.internal.UrlEncode
  * legacy adapter is inferred. Golden-fixture tests remain the engine's behavioural specification.
  *
  * Extracted relative links still use the source's base URL (for Ksoup `abs:*` and [absolutize]),
- * not [SourceResponse.finalUrl]. GET redirects are resolved independently against each requested
- * hop, with source headers selected before every send by immutable signed credential authority.
+ * not [SourceResponse.finalUrl]. Redirects are resolved independently against each requested hop,
+ * with two-tier source header confinement selected before every send by immutable signed authority.
  *
  * The effective base URL is resolved once per public verb invocation from the active catalog
  * projection through [SourceBaseUrlProvider], falling back to [SourceConfig.baseUrl] when none
@@ -79,8 +87,18 @@ public class GenericSourceEngine(
 
     public override val api: String = config.api
 
-    private val staticHeaders = config.headers.toMap()
-    private val headerPolicy = SourceHeaderPolicy(config.baseUrl, config.imageBase, config.trustedHosts)
+    private val staticHeaders: Map<String, String> = config.headers.toMap()
+    private val validatedStaticHeaders: Map<String, String>? = validateAndDeduplicateHeadersOrNull(staticHeaders)
+    private val staticImageHeaders: Map<String, String> = config.imageHeaders.toMap()
+    private val headerPolicy: SourceHeaderPolicy = SourceHeaderPolicy(
+        baseUrl = config.baseUrl,
+        imageBase = config.imageBase,
+        trustedHosts = config.trustedHosts,
+        trustedDomainSuffixes = config.trustedDomainSuffixes,
+    )
+    private val previousHostsLower: Set<String> = config.previousHosts.map { it.asciiLowercase() }.toSet()
+    private val previousImageHostsLower: Set<String> = config.previousImageHosts.map { it.asciiLowercase() }.toSet()
+
     private val compiledRegexes: Map<String, Regex> = buildMap {
         for (spec in config.fields.values) {
             for (transform in spec.transform) {
@@ -92,6 +110,111 @@ public class GenericSourceEngine(
                 }
             }
         }
+    }
+
+    private val compiledFieldVars: Map<String, List<CompiledFieldVar>> = buildMap {
+        for ((key, spec) in config.fields) {
+            if (spec.vars.isEmpty()) continue
+            put(
+                key,
+                spec.vars.entries.map { (name, expr) ->
+                    val parts = expr.split('|')
+                    val loc0 = parts[0].trim()
+                    val isDirToken = loc0 == "root:__dir"
+                    val rootLocator = if (!isDirToken && loc0.startsWith("root:")) {
+                        loc0.removePrefix("root:").trim()
+                    } else {
+                        null
+                    }
+                    val itemLocators = if (!isDirToken && rootLocator == null) {
+                        parts[0].split(',').map { it.trim() }
+                    } else {
+                        emptyList()
+                    }
+                    val transforms = if (parts.size > 1) {
+                        parts.drop(1).map { TransformSpec(fn = it.trim()) }
+                    } else {
+                        emptyList()
+                    }
+                    CompiledFieldVar(
+                        name = name,
+                        isDirToken = isDirToken,
+                        rootLocator = rootLocator,
+                        itemLocators = itemLocators,
+                        transforms = transforms,
+                    )
+                },
+            )
+        }
+    }
+
+    private val compiledTemplateRefs: Map<String, Set<String>> = buildMap {
+        fun record(template: String) {
+            if (template.isNotEmpty() && template !in this) {
+                put(template, Templates.references(template))
+            }
+        }
+        for (endpoint in config.endpoints.values) {
+            record(endpoint.url)
+            endpoint.formBody.values.forEach(::record)
+            record(endpoint.jsonBody)
+            endpoint.headers.values.forEach(::record)
+        }
+        staticImageHeaders.values.forEach(::record)
+    }
+
+    private val extractionPlans: CompiledExtractionPlans = run {
+        val hasHtmlEndpoint = config.endpoints.values.any(Extractor::isHtml)
+        val hasJsonEndpoint = config.endpoints.values.any { !Extractor.isHtml(it) }
+        val jsonPaths = LinkedHashMap<String, JsonPath.Compiled>()
+        val cssEvaluators = LinkedHashMap<String, Evaluator>()
+
+        fun addJson(path: String) {
+            if (path.isNotEmpty() && path !in jsonPaths) {
+                JsonPath.compile(path)?.let { jsonPaths[path] = it }
+            }
+        }
+
+        fun addCss(selector: String) {
+            if (selector.isNotBlank() && selector !in cssEvaluators) {
+                Extractor.compileCssSelector(selector)?.let { cssEvaluators[selector] = it }
+            }
+        }
+
+        for (endpoint in config.endpoints.values) {
+            if (Extractor.isHtml(endpoint)) {
+                addCss(endpoint.listSelector)
+                addCss(endpoint.lastPageLocator)
+                endpoint.listFilters.forEach { addCss(it.path) }
+            } else {
+                Extractor.coalescedPaths(endpoint.root).forEach(::addJson)
+                addJson(endpoint.lastPageLocator)
+                endpoint.listFilters.forEach { addJson(it.path) }
+            }
+        }
+        for ((key, spec) in config.fields) {
+            if (hasJsonEndpoint) {
+                addJson(spec.path)
+                addJson(spec.fallbackPath)
+                addJson(spec.listPath)
+            }
+            if (hasHtmlEndpoint) {
+                addCss(spec.selector)
+                addCss(spec.listSelector)
+                spec.fallbackSelectors.forEach(::addCss)
+            }
+            compiledFieldVars[key]?.forEach { v ->
+                v.rootLocator?.let { loc ->
+                    if (hasJsonEndpoint) addJson(loc)
+                    if (hasHtmlEndpoint) addCss(loc)
+                }
+                v.itemLocators.forEach { loc ->
+                    if (hasJsonEndpoint) addJson(loc)
+                    if (hasHtmlEndpoint) addCss(loc)
+                }
+            }
+        }
+        CompiledExtractionPlans(jsonPaths = jsonPaths, cssEvaluators = cssEvaluators)
     }
 
     /**
@@ -137,20 +260,19 @@ public class GenericSourceEngine(
         val endpoint = config.endpoints["details"]
             ?: return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("endpoint:details"))
         val baseUrl = resolveEffectiveBaseUrl()
-        val detailHeaders = requestHeaders()
+        val capturedHeaders = readCapturedHeaders()
         val base = runRequest(
             endpoint,
             vars(baseUrl = baseUrl, itemUrl = manga.url),
-            precomputedHeaders = detailHeaders,
+            precomputedCaptured = capturedHeaders,
             requireItemId = true,
         ) { resp ->
             detailsFrom(manga, endpoint, resp.body, baseUrl)
         }
         // Some sources serve manga metadata and chapters through two distinct endpoints.
-        // scalars and the chapter list from two DISTINCT endpoints. When a `chapters` endpoint is declared,
-        // fetch it as a SECOND request and replace the (inline) chapter list with the chapters parsed from
-        // THAT body — using the chapters endpoint's own root/listSelector (so JSON `root` and HTML
-        // `listSelector`/POST_FORM all work). If the second request fails, the whole details request
+        // When a `chapters` endpoint is declared, fetch it as a SECOND request and replace the
+        // (inline) chapter list with the chapters parsed from THAT body — using the chapters
+        // endpoint's own root/listSelector. If the second request fails, the whole details request
         // fails instead of returning a misleading chapter-less success.
         val chaptersEndpoint = config.endpoints["chapters"]
         if (base !is SourceEngineResult.Success || chaptersEndpoint == null) return@withFailureBoundary base
@@ -159,7 +281,7 @@ public class GenericSourceEngine(
                 chaptersEndpoint,
                 vars(baseUrl = baseUrl, itemUrl = manga.url),
                 baseUrl,
-                detailHeaders,
+                capturedHeaders,
             )
         ) {
             is SourceEngineResult.Success -> SourceEngineResult.Success(base.value.copy(chapters = chapters.value))
@@ -173,32 +295,41 @@ public class GenericSourceEngine(
     ): SourceEngineResult<List<SourcePage>> = withFailureBoundary {
         val endpoint = config.endpoints["pages"]
             ?: return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("endpoint:pages"))
-        val baseUrl = resolveEffectiveBaseUrl()
-        val pageHeaders = if (endpoint.format == DilarChapterProtocol.FORMAT) emptyMap() else requestHeaders()
-        // Reuse the already-read headers for the HTTP request too — pages() opens a chapter on the hot
-        // path, and a second requestHeaders() would re-read persistent storage.
-        val result = runRequest(endpoint, vars(baseUrl = baseUrl, itemUrl = manga.url, chapterUrl = chapter.url), precomputedHeaders = pageHeaders, encryptedReader = true, requireItemId = true) { resp ->
-                // Parse the (large) page body once and read both the page list and the response root off it.
-                val parsed = Extractor.parse(resp.body, baseUrl, endpoint)
-                val scopes = parsed.listScopes()
-                // The response root scope + chosen-list dir let a page.image template reference a sibling of
-                // the page array (e.g. DilarV2's `{root:storage_key}`) and the `{root:__dir}` token bound to
-                // which coalesced list-root (webp_pages vs pages) was used.
-                val rootScope = parsed.rootScope()
-                val chosenDir = chosenRootDir(rootScope, endpoint)
-                // If the source exposes a per-page order field, sort numerically by it (generic, reusable):
-                // some APIs return page images out of array order (mirrors legacy `images.sortedBy { order }`).
-                val ordered = if (config.fields["page.order"] != null) {
-                    scopes.sortedBy { text(it, "page.order", baseUrl).toDoubleOrNull()?.takeIf { n -> n.isFinite() } ?: 0.0 }
-                } else {
-                    scopes
+        val isEncryptedReader = endpoint.format == DilarChapterProtocol.FORMAT
+        // Encrypted reader protocol is strictly pinned to the signed immutable config.baseUrl,
+        // NEVER the user-editable baseUrlProvider.
+        val baseUrl = if (isEncryptedReader) config.baseUrl else resolveEffectiveBaseUrl()
+        val capturedHeaders = if (isEncryptedReader) emptyMap() else readCapturedHeaders()
+        val pageImageHeaders = if (isEncryptedReader) emptyMap() else buildPageImageHeaders(baseUrl, capturedHeaders)
+        // Reuse the already-read captured snapshot for both the HTTP request and extracted page headers.
+        val result = runRequest(
+            endpoint,
+            vars(baseUrl = baseUrl, itemUrl = manga.url, chapterUrl = chapter.url),
+            precomputedCaptured = capturedHeaders,
+            encryptedReader = true,
+            requireItemId = true,
+        ) { resp ->
+            // Parse the (large) page body once and read both the page list and the response root off it.
+            val parsed = Extractor.parse(resp.body, baseUrl, endpoint, extractionPlans)
+            val scopes = parsed.listScopes()
+            // The response root scope + chosen-list dir let a page.image template reference a sibling of
+            // the page array (e.g. DilarV2's `{root:storage_key}`) and the `{root:__dir}` token bound to
+            // which coalesced list-root (webp_pages vs pages) was used.
+            val rootScope = parsed.rootScope()
+            val chosenDir = chosenRootDir(rootScope, endpoint)
+            // If the source exposes a per-page order field, sort numerically by it (generic, reusable):
+            // some APIs return page images out of array order (mirrors legacy `images.sortedBy { order }`).
+            val ordered = if (config.fields["page.order"] != null) {
+                scopes.sortedBy { text(it, "page.order", baseUrl).toDoubleOrNull()?.takeIf { n -> n.isFinite() } ?: 0.0 }
+            } else {
+                scopes
+            }
+            val htmlImages = Extractor.isHtml(endpoint)
+            ordered.mapNotNull { scope ->
+                pageDestination(scope, rootScope, chosenDir, htmlImages, baseUrl)?.let { destination ->
+                    SourcePage(url = destination.url, headers = headerPolicy.headersFor(destination, pageImageHeaders))
                 }
-                val htmlImages = Extractor.isHtml(endpoint)
-                ordered.mapNotNull { scope ->
-                    pageDestination(scope, rootScope, chosenDir, htmlImages, baseUrl)?.let { destination ->
-                        SourcePage(url = destination.url, headers = headerPolicy.headersFor(destination, pageHeaders))
-                    }
-                }
+            }
         }
         // A challenge/interstitial or a document with no usable images is not a readable chapter.
         if (result is SourceEngineResult.Success && result.value.isEmpty()) {
@@ -228,7 +359,7 @@ public class GenericSourceEngine(
             is SourceEngineResult.Failure -> return c
         }
         return runRequest(endpoint, vars(baseUrl = baseUrl, page = page, query = query), composed) { resp ->
-            Extractor.listScopes(resp.body, baseUrl, endpoint)
+            Extractor.listScopes(resp.body, baseUrl, endpoint, extractionPlans)
                 .filter { passesFilters(it, endpoint.listFilters) }
                 .filterNot { isBlacklistedByGenre(it, verb) }
                 .map { map(it, verb, baseUrl) }
@@ -261,26 +392,23 @@ public class GenericSourceEngine(
     /**
      * Drop a list item whose genres intersect [SourceConfig.blacklistGenres] — case-insensitive
      * substring match, mirroring the legacy `hasBlacklistedGenres` (`genre.lowercase().contains(bl)`).
-     * Sources that declare a blacklist (e.g. Zazamanga's adult-genre list) thus filter their home/search/
-     * featured feeds for parity. A source with no blacklist, or one whose items carry no `item.genres`,
-     * never filters.
      */
     private fun isBlacklistedByGenre(scope: ItemScope, verb: String): Boolean {
         if (config.blacklistGenres.isEmpty()) return false
-        // Resolve genres through the per-verb override (e.g. `search.item.genres`) just like the mapping
-        // path does — otherwise a source declaring genres only for a specific verb would silently skip
-        // blacklist filtering on that verb. No genres declared for this verb → nothing to filter.
         val key = verbKey(verb, "item.genres")
         if (config.fields[key] == null) return false
         val genres = textList(scope, key)
         return genres.any { g -> config.blacklistGenres.any { bl -> g.contains(bl, ignoreCase = true) } }
     }
 
+    private fun templateRefs(template: String): Set<String> =
+        compiledTemplateRefs[template] ?: Templates.references(template)
+
     private suspend fun <T> runRequest(
         endpoint: EndpointSpec,
         vars: Map<String, String>,
         composed: ComposedFilters = ComposedFilters.EMPTY,
-        precomputedHeaders: Map<String, String>? = null,
+        precomputedCaptured: Map<String, String>? = null,
         encryptedReader: Boolean = false,
         requireItemId: Boolean = false,
         extract: (SourceResponse) -> T,
@@ -295,18 +423,18 @@ public class GenericSourceEngine(
                 SourceHttpMethod.POST_JSON -> listOf(endpoint.jsonBody)
                 else -> emptyList()
             }
-            if (requestTemplates.any { "chapterId" in Templates.references(it) } && vars["chapterId"].isNullOrEmpty()) {
+            if (requestTemplates.any { "chapterId" in templateRefs(it) } && vars["chapterId"].isNullOrEmpty()) {
                 return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("request:chapterId"))
             }
             val requiresId =
-                "id" in Templates.references(endpoint.url) ||
-                    (requireItemId && requestTemplates.any { "id" in Templates.references(it) })
+                "id" in templateRefs(endpoint.url) ||
+                    (requireItemId && requestTemplates.any { "id" in templateRefs(it) })
             if (requiresId && vars["id"].isNullOrEmpty()) {
                 return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("request:id"))
             }
+            val resolvedBaseUrl = vars["baseUrl"].orEmpty()
             val requestVars = vars + composed.templateVars
             val url = FilterRequestComposer.appendQueryPairs(Templates.expand(endpoint.url, requestVars), composed.queryPairs)
-            val headers = mergeHeadersCaseInsensitively(precomputedHeaders ?: requestHeaders(), composed.headerEntries)
             val form = if (method == SourceHttpMethod.POST_FORM) {
                 endpoint.formBody.map { (key, value) -> key to Templates.expand(value, requestVars) } + composed.formEntries
             } else {
@@ -328,7 +456,9 @@ public class GenericSourceEngine(
             }
             val response = if (endpoint.format == DilarChapterProtocol.FORMAT) {
                 if (!encryptedReader || method != SourceHttpMethod.GET || config.usesCapturedHeaders ||
-                    staticHeaders.isNotEmpty() || headers.isNotEmpty()
+                    staticHeaders.isNotEmpty() || staticImageHeaders.isNotEmpty() ||
+                    config.defaultHeadersPolicy != "none" || endpoint.headers.isNotEmpty() ||
+                    composed.headerEntries.isNotEmpty()
                 ) {
                     return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
                 }
@@ -336,12 +466,15 @@ public class GenericSourceEngine(
                     ?: return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("capability:sensitive-transport"))
                 val cryptography = sessionCryptography
                     ?: return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("capability:session-cryptography"))
-                DilarChapterProtocol(cryptography, privateTransport).read(url, vars["id"].orEmpty())
+                DilarChapterProtocol(cryptography, privateTransport, config.baseUrl).read(url, vars["id"].orEmpty())
             } else {
+                val captured = precomputedCaptured ?: readCapturedHeaders()
+                val headers = buildRequestHeaders(endpoint, resolvedBaseUrl, captured, composed.headerEntries)
                 executeWithRedirects(
-                    SourceRequest(url = url, method = method, formBody = form, jsonBody = jsonBody),
-                    headers,
-                    resolvedBaseUrl = vars["baseUrl"].orEmpty(),
+                    request = SourceRequest(url = url, method = method, formBody = form, jsonBody = jsonBody),
+                    headerSnapshot = headers,
+                    resolvedBaseUrl = resolvedBaseUrl,
+                    challengeMarkers = endpoint.challengeMarkers,
                 )
             }
             when (response) {
@@ -385,16 +518,22 @@ public class GenericSourceEngine(
         request: SourceRequest,
         headerSnapshot: Map<String, String>,
         resolvedBaseUrl: String,
+        challengeMarkers: List<String>,
     ): SourceEngineResult<SourceResponse> {
         val initialDestination = HttpDestination.parse(request.url)
             ?: return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         val liveBaseOrigin = HttpDestination.parse(resolvedBaseUrl)?.credentialOrigin
         val allowChallengeSignal =
-            headerPolicy.isAuthorized(initialDestination) ||
+            headerPolicy.isPublicTransportAuthorized(initialDestination) ||
                 (initialDestination.credentialOrigin != null && initialDestination.credentialOrigin == liveBaseOrigin)
+
+        val isGet = request.method == SourceHttpMethod.GET
+        val maxSends = if (isGet) MAX_GET_SENDS else MAX_POST_REDIRECTS + 1
+        val visited = HashSet<String>()
         var destination = initialDestination
-        // Ktor's default bound is twenty total sends, not twenty redirects per transport call.
-        repeat(20) {
+        visited.add(visitedKey(destination))
+
+        repeat(maxSends) {
             currentCoroutineContext().ensureActive()
             val response = http.execute(
                 request.copy(url = destination.url, headers = headerPolicy.headersFor(destination, headerSnapshot)),
@@ -403,14 +542,18 @@ public class GenericSourceEngine(
             if (response.body.length > MAX_RESPONSE_CHARS) {
                 return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
             }
-            if (isCloudflareChallenge(response)) {
+            if (isChallengeResponse(response, challengeMarkers)) {
                 // Preserve the challenge signal's original logical-request URL when its origin is authorized.
                 if (allowChallengeSignal) {
                     cloudflare?.onChallenge(config.api, request.url)
                 }
-                return SourceEngineResult.Failure(SourceEngineError.Http(403))
+                return SourceEngineResult.Failure(SourceEngineError.Challenge(response.status, request.url))
             }
-            if (request.method != SourceHttpMethod.GET || response.status !in GET_REDIRECT_STATUSES) {
+            if (response.status == 426) {
+                return SourceEngineResult.Failure(SourceEngineError.ProtocolUpgradeRequired(426))
+            }
+            val redirectStatuses = if (isGet) GET_REDIRECT_STATUSES else POST_REDIRECT_STATUSES
+            if (response.status !in redirectStatuses) {
                 return if (response.status in 200..299) {
                     SourceEngineResult.Success(response)
                 } else {
@@ -427,9 +570,32 @@ public class GenericSourceEngine(
             if (destination.scheme == "https" && next.scheme == "http") {
                 return SourceEngineResult.Failure(SourceEngineError.Http(response.status))
             }
+            if (!isGet) {
+                // POST replay is strictly same-origin only: 307/308 for any same-origin path, and
+                // 301/302 ONLY when the path differs solely by a trailing slash. Never cross-origin.
+                val sameOrigin = destination.credentialOrigin != null && next.credentialOrigin == destination.credentialOrigin
+                if (!sameOrigin) {
+                    return SourceEngineResult.Failure(SourceEngineError.Http(response.status))
+                }
+                if (response.status in POST_TRAILING_SLASH_STATUSES && !destination.differsOnlyByTrailingSlash(next)) {
+                    return SourceEngineResult.Failure(SourceEngineError.Http(response.status))
+                }
+            }
+            // Fail fast on redirect loops (self-loop, case-variant host loop, or cycle) instead of burning the hop budget.
+            if (!visited.add(visitedKey(next))) {
+                return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+            }
             destination = next
         }
         return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+    }
+
+    private fun visitedKey(destination: HttpDestination): String {
+        val originPrefix = destination.originUrl()?.trimEnd('/')
+            ?: "${destination.scheme}://${destination.host.asciiLowercase()}"
+        val querySuffix = destination.query?.let { "?$it" }.orEmpty()
+        val fragmentSuffix = destination.fragment?.let { "#$it" }.orEmpty()
+        return "$originPrefix${destination.path}$querySuffix$fragmentSuffix"
     }
 
     /**
@@ -494,39 +660,127 @@ public class GenericSourceEngine(
     }
 
     /**
-     * Static config headers, plus the per-api captured headers ONLY when [SourceConfig.usesCapturedHeaders]
-     * is set. A header-free source (e.g. Azora) skips the header-store read entirely — no needless I/O
-     * or log noise on every fetch. Copy caller-owned inputs so a suspended request/redirect chain
-     * and its page results retain one snapshot, even if storage changes before the response arrives.
+     * Snapshot and validate per-api captured headers once per verb invocation when
+     * [SourceConfig.usesCapturedHeaders] is set. Always ensures pre-validated static headers are valid.
      */
-    private suspend fun requestHeaders(): Map<String, String> =
-        if (config.usesCapturedHeaders) {
-            mergeHeadersCaseInsensitively(staticHeaders, headerStore.headersFor(config.api))
+    private suspend fun readCapturedHeaders(): Map<String, String> {
+        if (validatedStaticHeaders == null) throw InvalidHeaderException()
+        if (!config.usesCapturedHeaders) return emptyMap()
+        return validateAndDeduplicateHeadersOrNull(headerStore.headersFor(config.api))
+            ?: throw InvalidHeaderException()
+    }
+
+    private fun browserRequestDefaults(): Map<String, String> =
+        if (config.defaultHeadersPolicy == "browser") {
+            mapOf("User-Agent" to BROWSER_DEFAULT_USER_AGENT)
         } else {
-            mergeHeadersCaseInsensitively(emptyMap(), staticHeaders)
+            emptyMap()
         }
 
-    private fun mergeHeadersCaseInsensitively(
-        base: Map<String, String>,
-        overrides: Map<String, String>,
+    private fun browserImageDefaults(baseUrl: String): Map<String, String> {
+        if (config.defaultHeadersPolicy != "browser") return emptyMap()
+        val origin = HttpDestination.parse(baseUrl)?.originUrl()
+        return buildMap(2) {
+            put("User-Agent", BROWSER_DEFAULT_USER_AGENT)
+            if (origin != null) put("Referer", origin)
+        }
+    }
+
+    private fun interpolateHeaderMap(headers: Map<String, String>, baseUrl: String): Map<String, String> {
+        if (headers.isEmpty()) return emptyMap()
+        val headerVars = mapOf(
+            "baseUrl" to baseUrl.trimEnd('/'),
+            "imageBase" to config.imageBase.trimEnd('/'),
+        )
+        return buildMap(headers.size) {
+            for ((key, value) in headers) {
+                put(key, Templates.expand(value, headerVars))
+            }
+        }
+    }
+
+    /**
+     * Endpoint request header precedence (lowest -> highest, case-insensitive):
+     * browser defaults -> static `config.headers` -> `endpoint.headers` -> captured -> search filters.
+     */
+    private fun buildRequestHeaders(
+        endpoint: EndpointSpec,
+        baseUrl: String,
+        capturedHeaders: Map<String, String>,
+        filterHeaders: Map<String, String>,
     ): Map<String, String> {
-        val merged = LinkedHashMap<String, String>(base.size + overrides.size)
-        for ((key, value) in base) {
-            if (!HeaderNamePolicy.isHttpFieldName(key) ||
-                HeaderNamePolicy.isForbiddenRequestHeader(key) ||
-                !HeaderNamePolicy.isValidHeaderValue(value)
+        val validStatic = validatedStaticHeaders ?: throw InvalidHeaderException()
+        val browserDefaults = browserRequestDefaults()
+        if (browserDefaults.isEmpty() && endpoint.headers.isEmpty() && capturedHeaders.isEmpty() && filterHeaders.isEmpty()) {
+            return validStatic
+        }
+        val merged = LinkedHashMap<String, String>(
+            browserDefaults.size + validStatic.size + endpoint.headers.size + capturedHeaders.size + filterHeaders.size,
+        )
+        putValidatedCaseInsensitively(merged, browserDefaults, alreadyValidated = true)
+        putValidatedCaseInsensitively(merged, validStatic, alreadyValidated = true)
+        if (endpoint.headers.isNotEmpty()) {
+            putValidatedCaseInsensitively(merged, interpolateHeaderMap(endpoint.headers, baseUrl), alreadyValidated = false)
+        }
+        putValidatedCaseInsensitively(merged, capturedHeaders, alreadyValidated = true)
+        putValidatedCaseInsensitively(merged, filterHeaders, alreadyValidated = false)
+        return merged
+    }
+
+    /**
+     * Page image header precedence (lowest -> highest, case-insensitive):
+     * browser image defaults (`User-Agent` + origin-only `Referer`) -> static `config.headers` ->
+     * captured -> `config.imageHeaders`.
+     */
+    private fun buildPageImageHeaders(
+        baseUrl: String,
+        capturedHeaders: Map<String, String>,
+    ): Map<String, String> {
+        val validStatic = validatedStaticHeaders ?: throw InvalidHeaderException()
+        val browserDefaults = browserImageDefaults(baseUrl)
+        if (browserDefaults.isEmpty() && capturedHeaders.isEmpty() && staticImageHeaders.isEmpty()) {
+            return validStatic
+        }
+        val merged = LinkedHashMap<String, String>(
+            browserDefaults.size + validStatic.size + capturedHeaders.size + staticImageHeaders.size,
+        )
+        putValidatedCaseInsensitively(merged, browserDefaults, alreadyValidated = true)
+        putValidatedCaseInsensitively(merged, validStatic, alreadyValidated = true)
+        putValidatedCaseInsensitively(merged, capturedHeaders, alreadyValidated = true)
+        if (staticImageHeaders.isNotEmpty()) {
+            putValidatedCaseInsensitively(merged, interpolateHeaderMap(staticImageHeaders, baseUrl), alreadyValidated = false)
+        }
+        return merged
+    }
+
+    private fun putValidatedCaseInsensitively(
+        target: LinkedHashMap<String, String>,
+        source: Map<String, String>,
+        alreadyValidated: Boolean,
+    ) {
+        for ((key, value) in source) {
+            if (!alreadyValidated && (
+                    !HeaderNamePolicy.isHttpFieldName(key) ||
+                        HeaderNamePolicy.isForbiddenRequestHeader(key) ||
+                        !HeaderNamePolicy.isValidHeaderValue(value)
+                )
             ) {
                 throw InvalidHeaderException()
             }
-            merged.keys.removeAll { it.equals(key, ignoreCase = true) }
-            merged[key] = value
+            target.keys.removeAll { it.equals(key, ignoreCase = true) }
+            target[key] = value
         }
-        for ((key, value) in overrides) {
+    }
+
+    private fun validateAndDeduplicateHeadersOrNull(headers: Map<String, String>): Map<String, String>? {
+        if (headers.isEmpty()) return emptyMap()
+        val merged = LinkedHashMap<String, String>(headers.size)
+        for ((key, value) in headers) {
             if (!HeaderNamePolicy.isHttpFieldName(key) ||
                 HeaderNamePolicy.isForbiddenRequestHeader(key) ||
                 !HeaderNamePolicy.isValidHeaderValue(value)
             ) {
-                throw InvalidHeaderException()
+                return null
             }
             merged.keys.removeAll { it.equals(key, ignoreCase = true) }
             merged[key] = value
@@ -542,14 +796,30 @@ public class GenericSourceEngine(
         else -> SourceHttpMethod.GET
     }
 
-    private fun isCloudflareChallenge(response: SourceResponse): Boolean {
-        if (response.status != 403 && response.status != 503) return false
+    private fun isChallengeResponse(response: SourceResponse, challengeMarkers: List<String>): Boolean {
+        val cfMitigated = response.headers.entries.any { (k, v) ->
+            k.equals("cf-mitigated", ignoreCase = true) && v.trim().equals("challenge", ignoreCase = true)
+        }
+        if (cfMitigated) return true
+
+        val status = response.status
+        if (status == 429 || status in 520..524) return true
+
         val body = response.body
+        val hasCustomMarker = challengeMarkers.isNotEmpty() &&
+            challengeMarkers.any { marker -> marker.isNotEmpty() && body.contains(marker, ignoreCase = true) }
+
+        if (status in 200..299) {
+            return hasCustomMarker
+        }
+        if (status != 403 && status != 503) return false
+
         val hasChallengeMarker =
-            body.contains("Just a moment", ignoreCase = true) ||
+            hasCustomMarker ||
+                body.contains("Just a moment", ignoreCase = true) ||
                 body.contains("cf-chl", ignoreCase = true) ||
                 body.contains("challenge-platform", ignoreCase = true)
-        return if (response.status == 503) {
+        return if (status == 503) {
             hasChallengeMarker
         } else {
             hasChallengeMarker || body.contains("Cloudflare", ignoreCase = true)
@@ -560,9 +830,7 @@ public class GenericSourceEngine(
 
     /**
      * Per-verb field override: a field may be overridden for a specific list verb via a `<verb>.<base>`
-     * key (e.g. `featured.item.title`, `search.item.url`). Absent → the shared `item.*`. This lets one
-     * source map a verb whose response shape differs from the others — Demonicscans' featured carousel, or
-     * Tapas where home/featured are JSON (story-api) but search is HTML.
+     * key (e.g. `featured.item.title`, `search.item.url`). Absent → the shared `item.*`.
      */
     private fun verbKey(verb: String, base: String): String =
         if (config.fields.containsKey("$verb.$base")) "$verb.$base" else base
@@ -586,9 +854,7 @@ public class GenericSourceEngine(
 
     /**
      * A chapter is hidden when the source declares a `chapter.locked` field that resolves truthy
-     * (Azora: `isLocked=true`). Generic + reusable for any site with paid/locked chapters — sources
-     * without the field never filter. Locked chapters return empty images, so hiding them avoids a
-     * dead-end blank reader.
+     * (Azora: `isLocked=true`). Generic + reusable for any site with paid/locked chapters.
      */
     private fun isLockedChapter(scope: ItemScope, baseUrl: String, rootScope: ItemScope? = null): Boolean {
         if (config.fields["chapter.locked"] == null) return false
@@ -626,7 +892,7 @@ public class GenericSourceEngine(
     }
 
     private fun detailsFrom(manga: SourceMangaRef, endpoint: EndpointSpec, body: String, baseUrl: String): SourceDetails {
-        val parsed = Extractor.parse(body, baseUrl, endpoint)
+        val parsed = Extractor.parse(body, baseUrl, endpoint, extractionPlans)
         val root = parsed.rootScope()
         val chapterLocator = config.fields["detail.chapters"]
         val chapters = if (chapterLocator != null) {
@@ -651,8 +917,7 @@ public class GenericSourceEngine(
 
     /**
      * SourceChapter list parsed from a DEDICATED `chapters` response (the two-request "separated details"
-     * pattern). The list is located via the chapters endpoint's own `root`/`listSelector`; each element
-     * is mapped through the same `chapter.*` fields + locked-filter as the inline path.
+     * pattern).
      */
     private fun chaptersFrom(parsed: Extractor.ParsedBody, baseUrl: String): List<ExtractedChapter> {
         return chapterCollectionFrom(parsed.listScopes(), parsed.rootScope(), baseUrl)
@@ -670,67 +935,168 @@ public class GenericSourceEngine(
 
     /**
      * A chapter is kept only if it has a real destination. Locked/paywalled chapters on some sites use a
-     * placeholder `href="#"` (Team X) or no link — those resolve to a URL ending in `#` (or blank) and are
-     * dropped, mirroring legacy `url != "#"` filtering. Real chapter URLs never end in `#`, so this never
-     * drops a genuine chapter.
+     * placeholder `href="#"` (Team X) or no link — those resolve to a URL ending in `#` (or blank).
      */
     private fun isNavigable(url: String): Boolean = url.isNotBlank() && !url.endsWith("#")
 
     /**
-     * Fetch the `chapters` endpoint, paginating when [EndpointSpec.pageParam] is set: loop `pageParam=1,2,…`
-     * and concatenate, deciding "is there more?" from [EndpointSpec.lastPageLocator] (a numeric pagination
-     * widget → loop while page < max; or a `true`/`false` has-next flag). Mirrors the legacy multi-page
-     * chapter loops (Team X HTML pagination, Tapas JSON `has_next`). With no `pageParam` it is a single
-     * fetch (the original separated-details behavior). A failure on any required page fails the whole
-     * details call rather than returning the chapters gathered so far as a complete result.
+     * Fetch the `chapters` endpoint, paginating when [EndpointSpec.pageParam] is set starting at
+     * [EndpointSpec.pageStart] (default 1). When [EndpointSpec.lastPageLocator] yields a numeric
+     * `maxPage`, remaining known pages are fetched in bounded parallel waves (concurrency 3) while
+     * preserving exact page order and fail-closed error/cancellation semantics.
      */
     private suspend fun chaptersPaginated(
         endpoint: EndpointSpec,
         baseVars: Map<String, String>,
         baseUrl: String,
-        precomputedHeaders: Map<String, String>,
+        precomputedCaptured: Map<String, String>,
     ): SourceEngineResult<List<SourceChapter>> {
-        if (endpoint.pageParam in Templates.RESERVED_CHAPTER_PAGE_PARAMS) {
+        if (endpoint.pageParam in Templates.RESERVED_CHAPTER_PAGE_PARAMS || endpoint.pageStart < 0) {
             return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         }
         if (endpoint.pageParam.isEmpty()) {
-            return runRequest(endpoint, baseVars, precomputedHeaders = precomputedHeaders, requireItemId = true) { resp ->
-                chaptersFrom(Extractor.parse(resp.body, baseUrl, endpoint), baseUrl).orderedChapters()
+            return runRequest(endpoint, baseVars, precomputedCaptured = precomputedCaptured, requireItemId = true) { resp ->
+                chaptersFrom(Extractor.parse(resp.body, baseUrl, endpoint, extractionPlans), baseUrl).orderedChapters()
             }
         }
-        val all = mutableListOf<ExtractedChapter>()
-        var page = 1
-        var maxPage = Int.MAX_VALUE
+        val startPage = endpoint.pageStart
         val safetyCap = 200
-        while (page <= minOf(maxPage, safetyCap)) {
-            val pageVars = baseVars + (endpoint.pageParam to page.toString())
-            val res = runRequest(endpoint, pageVars, precomputedHeaders = precomputedHeaders, requireItemId = true) { resp ->
-                // Parse each chapters page once; the chapter list and the pagination locator both read it.
-                val parsed = Extractor.parse(resp.body, baseUrl, endpoint)
-                val groups = parsed.listScopes()
-                val chapters = chapterCollectionFrom(groups, parsed.rootScope(), baseUrl)
-                // A nonempty grouped page may contain only empty/locked release collections.
-                // That does not terminate an explicitly continuing feed. Keep the existing true
-                // empty-page sentinel, and the unchanged mapped-empty behavior for flat sources.
-                val terminalEmpty = if ("chapter.entries" in config.fields) groups.isEmpty() else chapters.isEmpty()
-                Triple(chapters, paginationState(parsed, endpoint, page), terminalEmpty)
+        val lastAllowedPage = startPage + safetyCap - 1
+
+        val firstPageResult = when (
+            val res = fetchChapterPage(endpoint, baseVars, baseUrl, precomputedCaptured, startPage)
+        ) {
+            is SourceEngineResult.Failure -> return res
+            is SourceEngineResult.Success -> res.value
+        }
+
+        val all = mutableListOf<ExtractedChapter>()
+        all += firstPageResult.chapters
+        if (!firstPageResult.state.hasNext) {
+            return SourceEngineResult.Success(all.orderedChapters())
+        }
+
+        val initialMaxPage = firstPageResult.state.maxPage
+        if (initialMaxPage != null) {
+            // Bounded parallel pagination when the widget exposes a numeric maxPage.
+            var maxPage: Int = initialMaxPage
+            var nextPage = startPage + 1
+            var lastHasNext = firstPageResult.state.hasNext
+            while (nextPage <= minOf(maxPage, lastAllowedPage)) {
+                val waveEnd = minOf(maxPage, lastAllowedPage)
+                val wavePages = (nextPage..waveEnd).toList()
+                when (
+                    val wave = fetchChapterPagesParallel(
+                        endpoint = endpoint,
+                        baseVars = baseVars,
+                        baseUrl = baseUrl,
+                        precomputedCaptured = precomputedCaptured,
+                        pages = wavePages,
+                    )
+                ) {
+                    is ParallelWave.Failed -> return wave.failure
+                    is ParallelWave.Completed -> {
+                        var hitTerminalEmpty = false
+                        for (pageResult in wave.pages) {
+                            if (pageResult.terminalEmpty) {
+                                hitTerminalEmpty = true
+                                break
+                            }
+                            all += pageResult.chapters
+                            pageResult.state.maxPage?.let { discovered ->
+                                if (discovered > maxPage) maxPage = discovered
+                            }
+                            lastHasNext = pageResult.state.hasNext
+                        }
+                        if (hitTerminalEmpty) break
+                        nextPage = waveEnd + 1
+                        if (nextPage > lastAllowedPage && (lastHasNext || maxPage > lastAllowedPage)) {
+                            return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+                        }
+                        if (!lastHasNext && nextPage > maxPage) break
+                    }
+                }
             }
-            when (res) {
+            if (nextPage > lastAllowedPage && (lastHasNext || maxPage > lastAllowedPage)) {
+                return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+            }
+            return SourceEngineResult.Success(all.orderedChapters())
+        }
+
+        // Sequential loop for boolean has_next / cursor-presence pagination.
+        var page = startPage + 1
+        while (page <= lastAllowedPage) {
+            when (val res = fetchChapterPage(endpoint, baseVars, baseUrl, precomputedCaptured, page)) {
                 is SourceEngineResult.Failure -> return res
                 is SourceEngineResult.Success -> {
-                    val (chs, state, terminalEmpty) = res.value
-                    if (terminalEmpty && page > 1) break
-                    all += chs
-                    state.maxPage?.let { maxPage = it }
-                    if (!state.hasNext) break
-                    // The bound limits work, not the source's chapter count. If more are required,
-                    // returning the accumulated prefix as a complete list would silently lose data.
-                    if (page == safetyCap) return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+                    val pageResult = res.value
+                    if (pageResult.terminalEmpty) break
+                    all += pageResult.chapters
+                    if (!pageResult.state.hasNext) break
+                    if (page == lastAllowedPage) return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
                     page++
                 }
             }
         }
         return SourceEngineResult.Success(all.orderedChapters())
+    }
+
+    private suspend fun fetchChapterPage(
+        endpoint: EndpointSpec,
+        baseVars: Map<String, String>,
+        baseUrl: String,
+        precomputedCaptured: Map<String, String>,
+        page: Int,
+    ): SourceEngineResult<ChapterPageResult> {
+        val pageVars = baseVars + (endpoint.pageParam to page.toString())
+        return runRequest(endpoint, pageVars, precomputedCaptured = precomputedCaptured, requireItemId = true) { resp ->
+            val parsed = Extractor.parse(resp.body, baseUrl, endpoint, extractionPlans)
+            val groups = parsed.listScopes()
+            val chapters = chapterCollectionFrom(groups, parsed.rootScope(), baseUrl)
+            val terminalEmpty = if ("chapter.entries" in config.fields) groups.isEmpty() else chapters.isEmpty()
+            ChapterPageResult(chapters, paginationState(parsed, endpoint, page), terminalEmpty)
+        }
+    }
+
+    private suspend fun fetchChapterPagesParallel(
+        endpoint: EndpointSpec,
+        baseVars: Map<String, String>,
+        baseUrl: String,
+        precomputedCaptured: Map<String, String>,
+        pages: List<Int>,
+    ): ParallelWave = coroutineScope {
+        val semaphore = Semaphore(CHAPTER_PAGE_CONCURRENCY)
+        val deferreds = pages.map { page ->
+            async {
+                semaphore.withPermit {
+                    fetchChapterPage(endpoint, baseVars, baseUrl, precomputedCaptured, page)
+                }
+            }
+        }
+        val orderedResults = ArrayList<ChapterPageResult>(pages.size)
+        for (i in deferreds.indices) {
+            when (val res = deferreds[i].await()) {
+                is SourceEngineResult.Failure -> {
+                    for (j in i + 1 until deferreds.size) {
+                        deferreds[j].cancel()
+                    }
+                    return@coroutineScope ParallelWave.Failed(res)
+                }
+                is SourceEngineResult.Success -> orderedResults += res.value
+            }
+        }
+        ParallelWave.Completed(orderedResults)
+    }
+
+    private data class ChapterPageResult(
+        val chapters: List<ExtractedChapter>,
+        val state: PageState,
+        val terminalEmpty: Boolean,
+    )
+
+    private sealed interface ParallelWave {
+        data class Completed(val pages: List<ChapterPageResult>) : ParallelWave
+        data class Failed(val failure: SourceEngineResult.Failure) : ParallelWave
     }
 
     private data class PageState(val hasNext: Boolean, val maxPage: Int?)
@@ -790,13 +1156,7 @@ public class GenericSourceEngine(
      * Resolve a field to its final string. Primary-or-template: if the primary locator
      * ([FieldSpec.path]/[FieldSpec.selector]) yields a non-empty value, use it; otherwise, if a
      * [FieldSpec.template] is set, expand it with `{baseUrl}`/`{imageBase}` plus [FieldSpec.vars]
-     * resolved from the scope. Transforms always apply last. This expresses both "build a URL from an
-     * id" (no primary, always template) and "title, else 'SourceChapter N'" (primary with template fallback).
-     *
-     * [strict] makes the template fail-closed: a required var that cannot be resolved (an empty
-     * response locator) throws [UnresolvedTemplateVarException] instead of expanding to "" and yielding
-     * a broken-but-plausible URL. URL fields ([link]/[image]) resolve strict; lenient text fields (a
-     * `"SourceChapter {num}"` display fallback) tolerate an empty var.
+     * resolved from the scope. Transforms always apply last.
      */
     private fun resolveField(
         scope: ItemScope,
@@ -810,7 +1170,7 @@ public class GenericSourceEngine(
         val primary = scope.field(spec)?.takeIf { it.isNotEmpty() }
         val base = when {
             primary != null -> primary
-            spec.template.isNotEmpty() -> Templates.expand(spec.template, fieldVars(scope, key, spec, baseUrl, rootScope, chosenDir, strict))
+            spec.template.isNotEmpty() -> Templates.expand(spec.template, fieldVars(scope, key, baseUrl, rootScope, chosenDir, strict))
             else -> ""
         }
         return Transforms.apply(base, spec.transform, compiledRegexes)
@@ -819,7 +1179,6 @@ public class GenericSourceEngine(
     private fun fieldVars(
         scope: ItemScope,
         key: String,
-        spec: FieldSpec,
         baseUrl: String,
         rootScope: ItemScope? = null,
         chosenDir: String = "",
@@ -827,53 +1186,41 @@ public class GenericSourceEngine(
     ): Map<String, String> = buildMap {
         put("baseUrl", baseUrl.trimEnd('/'))
         put("imageBase", config.imageBase.trimEnd('/'))
-        // A var expr is "locator" or "locator|fn1|fn2": resolve the locator from the scope, then apply
-        // the named (argless) transforms. This lets a template var be normalized — e.g. "number|format-number"
-        // reproduces legacy `formatChapterNumber` when building a "SourceChapter <n>" fallback name.
-        spec.vars.forEach { (name, expr) ->
-            val parts = expr.split('|')
-            val loc0 = parts[0].trim()
-            // `root:__dir` is an internal coalesce sentinel that is legitimately empty when the endpoint
-            // declares no rootDirs — never a "required var", so it never trips the strict check below.
-            val isDirToken = loc0 == "root:__dir"
+        val compiled = compiledFieldVars[key] ?: return@buildMap
+        for (plan in compiled) {
             val resolved = when {
-                isDirToken -> chosenDir
-                // Pages: response root. Chapters: the object containing the chapter collection
-                // (response root for details/chapters, parent feed item for recent chapters).
-                // This scope is passed by value through extraction, never stored between requests.
-                loc0.startsWith("root:") -> rootScope?.raw(loc0.removePrefix("root:").trim()).orEmpty()
-                // Otherwise resolve against the per-item scope. The locator may list COMMA-separated
-                // fallback locators (first non-empty wins) — lets one var span sources whose field name
-                // drifts per verb (e.g. SwatManga: home `serie_id`, featured `serie.id`, search `id`).
-                else -> parts[0].split(',')
-                    .firstNotNullOfOrNull { loc -> scope.raw(loc.trim())?.takeIf { it.isNotEmpty() } }
+                plan.isDirToken -> chosenDir
+                plan.rootLocator != null -> rootScope?.raw(plan.rootLocator).orEmpty()
+                else -> plan.itemLocators
+                    .firstNotNullOfOrNull { loc -> scope.raw(loc)?.takeIf { it.isNotEmpty() } }
                     .orEmpty()
             }
-            // Fail-closed: a required template var that resolved to nothing would expand to "" and build a
-            // broken URL (e.g. ".../postId="). Throw so runRequest fails closed.
-            if (strict && !isDirToken && resolved.isEmpty()) throw UnresolvedTemplateVarException(key, name)
-            val value = if (parts.size > 1) {
-                Transforms.apply(resolved, parts.drop(1).map { TransformSpec(fn = it.trim()) }, compiledRegexes)
+            if (strict && !plan.isDirToken && resolved.isEmpty()) {
+                throw UnresolvedTemplateVarException(key, plan.name)
+            }
+            val value = if (plan.transforms.isNotEmpty()) {
+                Transforms.apply(resolved, plan.transforms, compiledRegexes)
             } else {
                 resolved
             }
-            put(name, value)
+            put(plan.name, value)
         }
     }
 
-    /**
-     * A required template var resolved to nothing. Thrown from [fieldVars] when a URL field's template
-     * references a var whose response locator is empty; caught in [withFailureBoundary] and mapped to
-     * [SourceEngineError.Required] so the verb fails rather than emitting a plausible-but-wrong
-     * URL. Carries no `cause` — it is a deliberate fail-closed signal, not a transport failure.
-     */
+    private data class CompiledFieldVar(
+        val name: String,
+        val isDirToken: Boolean,
+        val rootLocator: String?,
+        val itemLocators: List<String>,
+        val transforms: List<TransformSpec>,
+    )
+
     private class UnresolvedTemplateVarException(val field: String, val varName: String) :
         Exception("unresolved template var '$varName' for field '$field'")
 
     /**
      * For a coalesced list-root (`endpoint.root = "webp_pages,pages"`), the dir token paired with whichever
-     * candidate is non-empty in the response root — surfaced to page templates as `{root:__dir}`. Empty
-     * when the endpoint declares no [EndpointSpec.rootDirs].
+     * candidate is non-empty in the response root — surfaced to page templates as `{root:__dir}`.
      */
     private fun chosenRootDir(rootScope: ItemScope, endpoint: EndpointSpec): String {
         if (endpoint.rootDirs.isEmpty()) return ""
@@ -891,13 +1238,14 @@ public class GenericSourceEngine(
         return scope.fieldList(spec).map { Transforms.apply(it, spec.transform, compiledRegexes) }.filter { it.isNotBlank() }
     }
 
-    /** A link field, absolutised against the live base URL. Resolves strict (a broken URL must fail-close). */
+    /** A link field, absolutised against the live base URL and host-canonicalized from `previousHosts`. */
     private fun link(scope: ItemScope, key: String, baseUrl: String, rootScope: ItemScope? = null): String {
         val spec = config.fields[key] ?: return ""
-        return absolutize(resolveField(scope, key, spec, baseUrl, rootScope, strict = true), baseUrl)
+        val resolved = absolutize(resolveField(scope, key, spec, baseUrl, rootScope, strict = true), baseUrl)
+        return canonicalizeHost(resolved, baseUrl, previousHostsLower)
     }
 
-    /** An image field, absolutised against [SourceConfig.imageBase] (falling back to the live base); null if absent. */
+    /** An image field, absolutised against [SourceConfig.imageBase] (falling back to live base) and host-canonicalized. */
     private fun image(
         scope: ItemScope,
         key: String,
@@ -908,14 +1256,17 @@ public class GenericSourceEngine(
     ): String? {
         val spec = config.fields[key] ?: return null
         val value = resolveField(scope, key, spec, baseUrl, rootScope, chosenDir, strict = true).takeIf { it.isNotEmpty() } ?: return null
-        return absolutize(
+        val imageTarget = config.imageBase.ifEmpty { baseUrl }
+        val resolved = absolutize(
             value,
-            config.imageBase.ifEmpty { baseUrl },
+            imageTarget,
             encodePathSpaces = htmlImages && spec.template.isEmpty(),
-        ).takeIf { it.isNotEmpty() }
+        ).takeIf { it.isNotEmpty() } ?: return null
+        val afterImageHosts = canonicalizeHost(resolved, imageTarget, previousImageHostsLower)
+        return canonicalizeHost(afterImageHosts, baseUrl, previousHostsLower)
     }
 
-    /** Only extracted HTML path spaces are accommodated; URI and credential guards remain strict. */
+    /** Only extracted HTML path spaces are accommodated; URI, canonicalization, and credential guards remain strict. */
     private fun pageDestination(
         scope: ItemScope,
         rootScope: ItemScope,
@@ -927,14 +1278,35 @@ public class GenericSourceEngine(
         val extracted = resolveField(scope, "page.image", spec, baseUrl, rootScope, chosenDir, strict = true)
         val value = if (htmlImages && spec.template.isEmpty()) {
             HttpDestination.encodeExtractedImagePathSpaces(extracted)
-        } else extracted
+        } else {
+            extracted
+        }
         if (value.isEmpty() || !HttpDestination.isSafeImageReference(value)) return null
+        val imageTarget = config.imageBase.ifEmpty { baseUrl }
         val url = if (value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)) {
             value
         } else {
-            absolutize(value, config.imageBase.ifEmpty { baseUrl })
+            absolutize(value, imageTarget)
         }
-        return HttpDestination.parse(url)
+        val afterImageHosts = canonicalizeHost(url, imageTarget, previousImageHostsLower)
+        val canonicalUrl = canonicalizeHost(afterImageHosts, baseUrl, previousHostsLower)
+        return HttpDestination.parse(canonicalUrl)
+    }
+
+    /**
+     * Rewrite extracted URLs whose host matches declared historical hosts to [targetBaseUrl]'s
+     * origin, preserving exact path, query, and fragment.
+     */
+    private fun canonicalizeHost(
+        url: String,
+        targetBaseUrl: String,
+        oldHosts: Set<String>,
+    ): String {
+        if (oldHosts.isEmpty() || url.isEmpty()) return url
+        val dest = HttpDestination.parse(url) ?: return url
+        if (dest.host.asciiLowercase() !in oldHosts) return url
+        val target = HttpDestination.parse(targetBaseUrl) ?: return url
+        return dest.withOriginOf(target)?.url ?: url
     }
 
     private fun ratingInt(value: String): Int? =
@@ -1011,8 +1383,15 @@ public class GenericSourceEngine(
 
     internal companion object {
         const val MAX_RESPONSE_CHARS: Int = 8 * 1024 * 1024
+        const val BROWSER_DEFAULT_USER_AGENT: String =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val MAX_GET_SENDS: Int = 20
+        private const val MAX_POST_REDIRECTS: Int = 3
+        private const val CHAPTER_PAGE_CONCURRENCY: Int = 3
         private const val MAX_ERROR_CAUSE_DEPTH: Int = 8
         private val GET_REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
+        private val POST_REDIRECT_STATUSES = setOf(301, 302, 307, 308)
+        private val POST_TRAILING_SLASH_STATUSES = setOf(301, 302)
         private val OFFLINE_EXCEPTION_NAMES = setOf(
             "UnknownHostException",
             "UnresolvedAddressException",

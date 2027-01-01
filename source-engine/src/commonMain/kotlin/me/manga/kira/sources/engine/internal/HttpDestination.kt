@@ -10,11 +10,48 @@ internal data class CredentialOrigin(val scheme: String, val host: String, val p
 internal class HttpDestination private constructor(
     val url: String,
     val scheme: String,
+    val host: String,
     val credentialOrigin: CredentialOrigin?,
     private val reference: HttpReference,
 ) {
+    val path: String get() = reference.path
+    val query: String? get() = reference.query
+    val fragment: String? get() = reference.fragment
+
     fun resolve(location: String): HttpDestination? =
         HttpReference.parse(location)?.resolveAgainst(reference)?.encodedUrl()?.let { parse(it) }
+
+    /** Rewrite scheme + authority to [target]'s origin, preserving exact path, query, and fragment. */
+    fun withOriginOf(target: HttpDestination): HttpDestination? =
+        HttpReference(
+            scheme = target.reference.scheme,
+            authority = target.reference.authority,
+            path = reference.path,
+            query = reference.query,
+            fragment = reference.fragment,
+        ).encodedUrl().let { parse(it) }
+
+    /** True iff [other] has the exact same credential origin, query, fragment, and differs only by a single trailing '/'. */
+    fun differsOnlyByTrailingSlash(other: HttpDestination): Boolean {
+        if (credentialOrigin == null || credentialOrigin != other.credentialOrigin) return false
+        if (reference.query != other.reference.query || reference.fragment != other.reference.fragment) return false
+        val a = reference.path
+        val b = other.reference.path
+        return (b == "$a/" && !a.endsWith('/')) || (a == "$b/" && !b.endsWith('/'))
+    }
+
+    /** Canonical origin-only URL with trailing slash (e.g. `https://example.com/` or `https://example.com:8443/`). */
+    fun originUrl(): String? {
+        val origin = credentialOrigin ?: return null
+        val defaultPort =
+            (origin.scheme == "https" && origin.port == 443) ||
+                (origin.scheme == "http" && origin.port == 80)
+        return if (defaultPort) {
+            "${origin.scheme}://${origin.host}/"
+        } else {
+            "${origin.scheme}://${origin.host}:${origin.port}/"
+        }
+    }
 
     /** Encoded identity only: no query/fragment, decoding, or re-encoding of an existing URL. */
     fun lastPathSegment(): String? = reference.path.trimEnd('/').substringAfterLast('/')
@@ -57,7 +94,7 @@ internal class HttpDestination private constructor(
                 if (digits.isEmpty() || digits.any { it !in '0'..'9' }) return null
                 digits.toIntOrNull()?.takeIf { it in 1..65_535 } ?: return null
             }
-            return HttpDestination(url, scheme, credentialHost?.let { CredentialOrigin(scheme, it, port) }, reference)
+            return HttpDestination(url, scheme, host, credentialHost?.let { CredentialOrigin(scheme, it, port) }, reference)
         }
 
         /** Page extraction may keep its existing relative-base rules, but not repair an unsafe URI. */
@@ -101,6 +138,38 @@ internal class HttpDestination private constructor(
         fun trustedHostOrigin(host: String): CredentialOrigin? {
             if (host.any { it in ":/?#" }) return null
             return parse("https://$host")?.credentialOrigin
+        }
+
+        /**
+         * Bare ASCII DNS suffix with at least 2 labels (e.g. `mangalik.net`). Rejects wildcards,
+         * schemes, ports, paths, trailing/leading dots, non-ASCII labels, single-label TLDs, and IP literals.
+         */
+        fun isValidDomainSuffix(suffix: String): Boolean {
+            if (suffix.isEmpty() || suffix.any { it in ":/?#@\\%*" || it.isWhitespace() || it.code <= 0x20 || it.code >= 0x7F }) {
+                return false
+            }
+            if (!isCredentialDnsName(suffix) || isCanonicalIpv4(suffix)) return false
+            val labels = suffix.split('.')
+            if (labels.size < 2) return false
+            val lastLabel = labels.last().asciiLowercase()
+            val numericTld = lastLabel.all { it in '0'..'9' } ||
+                (lastLabel.startsWith("0x") && lastLabel.length > 2 && lastLabel.drop(2).all { it.isAsciiHex() })
+            return !numericTld
+        }
+
+        /** True iff [host] is a canonical ASCII DNS hostname (not an IPv4 or bracketed IPv6 literal). */
+        fun isDnsHost(host: String): Boolean =
+            !host.startsWith('[') && !isCanonicalIpv4(host) && isCredentialDnsName(host)
+
+        /** True iff [url] is a clean HTTPS origin (no path beyond optional trailing '/', no query/fragment). */
+        fun isValidSignedHttpsOrigin(url: String): Boolean {
+            if ('#' in url) return false
+            val dest = parse(url) ?: return false
+            return dest.scheme == "https" &&
+                dest.credentialOrigin != null &&
+                dest.query == null &&
+                dest.fragment == null &&
+                (dest.path.isEmpty() || dest.path == "/")
         }
     }
 }

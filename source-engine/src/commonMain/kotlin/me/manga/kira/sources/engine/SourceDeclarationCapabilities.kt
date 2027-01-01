@@ -48,6 +48,9 @@ public class SourceDeclarationCapabilities(
         private val findings = linkedSetOf<SourceDeclarationFinding>()
 
         fun validate(): List<SourceDeclarationFinding> {
+            source.imageHeaders.values.forEachIndexed { index, value ->
+                template(value, Templates.FIELD_VARIABLES, "imageHeaders[$index].value")
+            }
             source.endpoints.entries.forEachIndexed { index, (verb, endpoint) ->
                 if (verb !in ENDPOINT_VERBS) pagination(verb, endpoint, "endpoints[$index]", emptyList())
             }
@@ -67,6 +70,9 @@ public class SourceDeclarationCapabilities(
                     variables += endpoint.pageParam
                 }
                 templates.forEach { (fieldPath, value) -> template(value, variables, fieldPath) }
+                endpoint.headers.values.forEachIndexed { index, value ->
+                    template(value, Templates.FIELD_VARIABLES, "$path.headers[$index].value")
+                }
                 pagination(verb, endpoint, path, templates.map { it.second })
                 endpointLocators(verb, endpoint, path)
                 fields(verb, endpoint)
