@@ -24,9 +24,27 @@ import me.manga.kira.source.contracts.SourceSessionCryptography
 internal class DilarChapterProtocol(
     private val crypto: SourceSessionCryptography,
     private val transport: SourceSensitiveTransport,
+    signedBaseUrl: String,
 ) {
+    private val signedOriginDestination: HttpDestination? =
+        signedBaseUrl.takeIf { HttpDestination.isValidSignedHttpsOrigin(it) }?.let { HttpDestination.parse(it) }
+
     suspend fun read(url: String, seriesId: String): SourceEngineResult<SourceResponse> {
-        val releaseId = READER_URL.matchEntire(url)?.groupValues?.get(1)
+        val originDest = signedOriginDestination
+            ?: return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+        val canonicalOrigin = originDest.originUrl()?.trimEnd('/')
+            ?: return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+        val requestDest = HttpDestination.parse(url)
+            ?: return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+        if (requestDest.credentialOrigin != originDest.credentialOrigin ||
+            requestDest.query != null ||
+            requestDest.fragment != null ||
+            !requestDest.path.startsWith(CHAPTERS_PATH_PREFIX)
+        ) {
+            return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
+        }
+        val releaseId = requestDest.path.removePrefix(CHAPTERS_PATH_PREFIX)
+            .takeIf { ID.matches(it) }
             ?: return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         if (!ID.matches(seriesId)) return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         currentCoroutineContext().ensureActive()
@@ -52,16 +70,20 @@ internal class DilarChapterProtocol(
             if (payload.flag("free_pass_required")) {
                 // Only this explicitly indicated ordinary flow is supported. No stored/guessed grant,
                 // enrollment, shortener or user-account flow, and no transport retry of the POST.
-                val response = send(SourceRequest(
-                    "$url/unlock/free",
-                    SourceHttpMethod.POST_JSON,
-                    headers + ("Content-Type" to "application/json"),
-                    jsonBody = "{}",
-                ))
+                val response = send(
+                    SourceRequest(
+                        "$url/unlock/free",
+                        SourceHttpMethod.POST_JSON,
+                        headers + ("Content-Type" to "application/json"),
+                        jsonBody = "{}",
+                    ),
+                )
                 val root = objectOf(response.body)
                 val grant = if (root.keys.any { it in ENVELOPE_FIELDS }) {
                     objectOf(decoder.decrypt(response.body, session, point))
-                } else root
+                } else {
+                    root
+                }
                 val token = grant.text("token")
                 require(token.isNotEmpty() && token.length <= 8192 && token.all { it.code in 33..126 })
                 val expires = grant["expires_at"] as? JsonPrimitive ?: throw IllegalArgumentException()
@@ -71,7 +93,7 @@ internal class DilarChapterProtocol(
                 payload = reader(token)
             }
             if (payload.flag("free_pass_required")) throw AccessRequired("free-pass")
-            val pages = ordinaryPages(payload)
+            val pages = ordinaryPages(payload, canonicalOrigin)
             // Normalize only authenticated, supported ordinary assets. Configs cannot accidentally
             // extract unqualified scheme2/encrypted metadata or turn a withheld response into [] PASS.
             return SourceEngineResult.Success(SourceResponse(200, JsonObject(mapOf("pages" to pages)).toString()))
@@ -84,7 +106,11 @@ internal class DilarChapterProtocol(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: HttpFailure) {
-            return SourceEngineResult.Failure(SourceEngineError.Http(failure.status))
+            return if (failure.status == 426) {
+                SourceEngineResult.Failure(SourceEngineError.ProtocolUpgradeRequired(426))
+            } else {
+                SourceEngineResult.Failure(SourceEngineError.Http(failure.status))
+            }
         } catch (failure: AccessRequired) {
             return SourceEngineResult.Failure(SourceEngineError.Required("source-access:${failure.kind}"))
         } catch (_: InvalidEncryptedSourceResponse) {
@@ -119,7 +145,7 @@ internal class DilarChapterProtocol(
         }
     }
 
-    private fun ordinaryPages(value: JsonObject): JsonArray {
+    private fun ordinaryPages(value: JsonObject, origin: String): JsonArray {
         val storage = value.text("storage_key").split('/')
         require(storage.size == 2 && ID.matches(storage[0]) && SEGMENT.matches(storage[1]))
         require(storage[1] != "." && storage[1] != "..")
@@ -140,36 +166,43 @@ internal class DilarChapterProtocol(
         // Current ordinary webp entries are strings, not old-parser {url,order} objects.
         // Absolute entries are already complete URLs: never append/transfer the media token.
         if (webp.isNotEmpty() && webp.all { it.startsWith("http") }) {
-            val prefix = "$ORIGIN/uploads/releases/${storage[0]}/${storage[1]}/"
+            val prefix = "$origin/uploads/releases/${storage[0]}/${storage[1]}/"
             require(webp.distinct().size == webp.size)
-            return JsonArray(webp.mapIndexed { index, url ->
-                require(url.startsWith(prefix) && '#' !in url && HttpDestination.parse(url) != null)
-                val components = url.removePrefix(prefix).substringBefore('?').split('/')
-                require(components.size == 2 && components.all { SEGMENT.matches(it) && it != "." && it != ".." })
-                normalizedPage(url, index)
-            })
+            return JsonArray(
+                webp.mapIndexed { index, url ->
+                    require(url.startsWith(prefix) && '#' !in url && HttpDestination.parse(url) != null)
+                    val components = url.removePrefix(prefix).substringBefore('?').split('/')
+                    require(components.size == 2 && components.all { SEGMENT.matches(it) && it != "." && it != ".." })
+                    normalizedPage(url, index)
+                },
+            )
         }
         require(pages.isNotEmpty())
         val alignedWebp = webp.isNotEmpty() && webp.size == pages.size
         val paths = mutableSetOf<String>()
-        return JsonArray(pages.mapIndexed { index, element ->
-            val page = element as? JsonObject ?: throw IllegalArgumentException()
-            val original = page.text("url")
-            val file = if (alignedWebp) webp[index] else original
-            require(SEGMENT.matches(file) && file != "." && file != ".." && paths.add(file))
-            // The website uses an alternate plain webp when available. Its s2/dir branch is
-            // a different image transform: do not present scrambled bytes as ordinary pages.
-            if (file == original && page["s2"] != null && page["s2"] != JsonNull) throw AccessRequired("image-scheme")
-            // Ordinary images use hq even for .webp; dir applies only to the separate s2 path.
-            // Array order is the current reader contract. Normalized indices also prevent a
-            // generic page.order declaration from re-sorting by obsolete provider metadata.
-            normalizedPage("$ORIGIN/uploads/releases/${storage[0]}/${storage[1]}/hq/$file?t=${UrlEncode.encode(token)}", index)
-        })
+        return JsonArray(
+            pages.mapIndexed { index, element ->
+                val page = element as? JsonObject ?: throw IllegalArgumentException()
+                val original = page.text("url")
+                val file = if (alignedWebp) webp[index] else original
+                require(SEGMENT.matches(file) && file != "." && file != ".." && paths.add(file))
+                // The website uses an alternate plain webp when available. Its s2/dir branch is
+                // a different image transform: do not present scrambled bytes as ordinary pages.
+                if (file == original && page["s2"] != null && page["s2"] != JsonNull) throw AccessRequired("image-scheme")
+                // Ordinary images use hq even for .webp; dir applies only to the separate s2 path.
+                // Array order is the current reader contract. Normalized indices also prevent a
+                // generic page.order declaration from re-sorting by obsolete provider metadata.
+                normalizedPage("$origin/uploads/releases/${storage[0]}/${storage[1]}/hq/$file?t=${UrlEncode.encode(token)}", index)
+            },
+        )
     }
 
-    private fun normalizedPage(url: String, index: Int): JsonObject = JsonObject(mapOf(
-        "url" to JsonPrimitive(url), "order" to JsonPrimitive(index),
-    ))
+    private fun normalizedPage(url: String, index: Int): JsonObject = JsonObject(
+        mapOf(
+            "url" to JsonPrimitive(url),
+            "order" to JsonPrimitive(index),
+        ),
+    )
 
     private fun JsonObject.text(key: String): String = (get(key) as? JsonPrimitive)?.let {
         if (it.isString) it.content else ""
@@ -189,10 +222,9 @@ internal class DilarChapterProtocol(
 
     companion object {
         const val FORMAT = "dilar-ecies-v16"
-        private const val ORIGIN = "https://dilar.tube"
+        private const val CHAPTERS_PATH_PREFIX = "/api/chapters/"
         private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
         private val ID = Regex("[1-9][0-9]{0,18}")
-        private val READER_URL = Regex("https://dilar\\.tube/api/chapters/([1-9][0-9]{0,18})")
         private val SEGMENT = Regex("[A-Za-z0-9_.-]{1,160}")
         private val ENVELOPE_FIELDS = setOf("v", "epk", "iv", "ct", "tag")
     }

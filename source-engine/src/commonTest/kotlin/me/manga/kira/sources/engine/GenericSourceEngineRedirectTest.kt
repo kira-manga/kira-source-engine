@@ -184,13 +184,19 @@ class GenericSourceEngineRedirectTest {
     }
 
     @Test
-    fun an_http_upgrade_can_follow_but_does_not_implicitly_authorize_the_https_origin() = runTest {
+    fun an_http_upgrade_forwards_tier_b_only_and_never_tier_a_credentials_unless_signed() = runTest {
         for (imageBase in listOf("", "https://api.test")) {
             val source = config().copy(baseUrl = "http://api.test", imageBase = imageBase)
             val http = RecordingTransport { _, send -> if (send == 1) redirect(301, "https://api.test/done") else SourceResponse(200, body) }
             GenericSourceEngine(source, http, FakeHeaderStore(captured)).home(1).valueOrFail()
             assertEquals(listOf("http://api.test/start", "https://api.test/done"), http.requests.map { it.url })
-            assertEquals(listOf(merged, if (imageBase.isEmpty()) emptyMap() else merged), http.requests.map { it.headers })
+            val expectedSecondHop = if (imageBase.isEmpty()) {
+                // Tier A (cOoKiE) stripped and synthetic non-URL Referer dropped; Tier B headers preserved.
+                mapOf("X-Precedence" to "captured", "X-Arbitrary" to "fixture-value")
+            } else {
+                merged
+            }
+            assertEquals(listOf(merged, expectedSecondHop), http.requests.map { it.headers })
         }
     }
 
@@ -205,16 +211,23 @@ class GenericSourceEngineRedirectTest {
     }
 
     @Test
-    fun redirects_and_empty_reference_loops_share_a_cap_of_twenty_total_sends() = runTest {
-        for (loop in listOf(false, true)) {
-            var reads = 0
-            val http = RecordingTransport { _, send -> redirect(302, if (loop) "" else "/hop/$send") }
-            val result = GenericSourceEngine(config(), http, SourceHeaderProvider { reads++; captured }).home(1)
-            assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), result)
-            assertEquals(20, http.requests.size)
-            assertEquals(if (loop) "https://api.test/start" else "https://api.test/hop/19", http.requests.last().url)
-            assertEquals(1, reads)
-        }
+    fun distinct_redirect_chains_cap_at_twenty_sends_while_loops_fail_fast() = runTest {
+        var reads = 0
+        val distinctHttp = RecordingTransport { _, send -> redirect(302, "/hop/$send") }
+        val distinctResult = GenericSourceEngine(config(), distinctHttp, SourceHeaderProvider { reads++; captured }).home(1)
+        assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), distinctResult)
+        assertEquals(20, distinctHttp.requests.size)
+        assertEquals("https://api.test/hop/19", distinctHttp.requests.last().url)
+        assertEquals(1, reads)
+
+        // Empty-reference self-loop fails fast on visited-URL detection without burning 20 sends.
+        reads = 0
+        val loopHttp = RecordingTransport { _, _ -> redirect(302, "") }
+        val loopResult = GenericSourceEngine(config(), loopHttp, SourceHeaderProvider { reads++; captured }).home(1)
+        assertEquals(SourceEngineResult.Failure(SourceEngineError.InvalidResponse), loopResult)
+        assertEquals(1, loopHttp.requests.size)
+        assertEquals("https://api.test/start", loopHttp.requests.single().url)
+        assertEquals(1, reads)
     }
 
     @Test
@@ -286,7 +299,7 @@ class GenericSourceEngineRedirectTest {
                 if (send == 1) redirect(302, "https://foreign.test/challenge") else SourceResponse(status, "Just a moment - synthetic fixture")
             }
             val engine = GenericSourceEngine(config(), http, FakeHeaderStore(captured), SourceChallengeListener { api, url -> signals += api to url })
-            assertEquals(SourceEngineResult.Failure(SourceEngineError.Http(403)), engine.home(1))
+            assertEquals(SourceEngineResult.Failure(SourceEngineError.Challenge(status, "https://api.test/start")), engine.home(1))
             assertEquals(listOf("redirect-fixture" to "https://api.test/start"), signals)
             assertEquals(listOf(merged, emptyMap()), http.requests.map { it.headers })
         }
