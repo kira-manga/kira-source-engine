@@ -79,7 +79,7 @@ internal class SourceHeaderPolicy(
 
     fun headersFor(destination: HttpDestination, snapshot: Map<String, String>): Map<String, String> =
         when (trustTierFor(destination)) {
-            HeaderTrustTier.CREDENTIAL -> snapshot
+            HeaderTrustTier.CREDENTIAL -> filterCredentialHeaders(snapshot)
             HeaderTrustTier.PUBLIC_TRANSPORT -> filterPublicTransportHeaders(snapshot)
             HeaderTrustTier.NONE -> emptyMap()
         }
@@ -88,20 +88,53 @@ internal class SourceHeaderPolicy(
         fun normalizeRefererToOrigin(referer: String): String? =
             HttpDestination.parse(referer.trim())?.originUrl()
 
+        private fun filterCredentialHeaders(snapshot: Map<String, String>): Map<String, String> {
+            if (snapshot.isEmpty()) return emptyMap()
+            val filtered = LinkedHashMap<String, String>(snapshot.size)
+            for ((name, value) in snapshot) {
+                if (!HeaderNamePolicy.isHttpFieldName(name) ||
+                    HeaderNamePolicy.isForbiddenRequestHeader(name) ||
+                    !HeaderNamePolicy.isValidHeaderValue(value)
+                ) {
+                    continue
+                }
+                putCaseInsensitive(filtered, name, value)
+            }
+            return filtered
+        }
+
         private fun filterPublicTransportHeaders(snapshot: Map<String, String>): Map<String, String> {
             if (snapshot.isEmpty()) return emptyMap()
             val filtered = LinkedHashMap<String, String>(snapshot.size)
             for ((name, value) in snapshot) {
-                if (HeaderNamePolicy.isCredentialHeader(name) || HeaderNamePolicy.isForbiddenRequestHeader(name)) {
+                if (!HeaderNamePolicy.isHttpFieldName(name) ||
+                    HeaderNamePolicy.isForbiddenRequestHeader(name) ||
+                    !HeaderNamePolicy.isValidHeaderValue(value) ||
+                    !HeaderNamePolicy.isPublicTransportHeader(name)
+                ) {
                     continue
                 }
                 if (name.equals("Referer", ignoreCase = true)) {
-                    normalizeRefererToOrigin(value)?.let { filtered[name] = it }
+                    val normalized = normalizeRefererToOrigin(value)
+                    if (normalized != null) {
+                        putCaseInsensitive(filtered, name, normalized)
+                    } else {
+                        filtered.keys.removeAll { it.equals(name, ignoreCase = true) }
+                    }
                 } else {
-                    filtered[name] = value
+                    putCaseInsensitive(filtered, name, value)
                 }
             }
             return filtered
+        }
+
+        private fun putCaseInsensitive(
+            target: LinkedHashMap<String, String>,
+            name: String,
+            value: String,
+        ) {
+            target.keys.removeAll { it.equals(name, ignoreCase = true) }
+            target[name] = value
         }
 
         private fun wwwEquivalentHost(host: String): String? {

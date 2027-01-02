@@ -50,6 +50,7 @@ import me.manga.kira.source.engine.internal.ItemScope
 import me.manga.kira.source.engine.internal.JsonEscape
 import me.manga.kira.source.engine.internal.JsonPath
 import me.manga.kira.source.engine.internal.MissingScriptIslandException
+import me.manga.kira.source.engine.internal.RegexSafety
 import me.manga.kira.source.engine.internal.SourceHeaderPolicy
 import me.manga.kira.source.engine.internal.Templates
 import me.manga.kira.source.engine.internal.Transforms
@@ -104,7 +105,7 @@ public class GenericSourceEngine(
             for (transform in spec.transform) {
                 if (transform.fn == "regex-replace" || transform.fn == "regex-extract") {
                     val pattern = transform.args["pattern"].orEmpty()
-                    if (pattern.isNotEmpty() && pattern !in this) {
+                    if (pattern.isNotEmpty() && pattern !in this && RegexSafety.isSafePortableRegex(pattern)) {
                         runCatching { Regex(pattern) }.getOrNull()?.let { put(pattern, it) }
                     }
                 }
@@ -229,7 +230,7 @@ public class GenericSourceEngine(
         val live =
             baseUrlProvider
                 ?.baseUrlFor(config.api)
-                ?.takeIf { isValidSourceBaseUrl(it) && HttpDestination.parse(it) != null }
+                ?.takeIf { isValidSourceBaseUrl(it) && HttpDestination.parse(it)?.credentialOrigin != null }
         return live ?: config.baseUrl
     }
 
@@ -433,10 +434,10 @@ public class GenericSourceEngine(
                 return@withFailureBoundary SourceEngineResult.Failure(SourceEngineError.Required("request:id"))
             }
             val resolvedBaseUrl = vars["baseUrl"].orEmpty()
-            val requestVars = vars + composed.templateVars
-            val url = FilterRequestComposer.appendQueryPairs(Templates.expand(endpoint.url, requestVars), composed.queryPairs)
+            val urlAndFormVars = vars + composed.pathTemplateVars
+            val url = FilterRequestComposer.appendQueryPairs(Templates.expand(endpoint.url, urlAndFormVars), composed.queryPairs)
             val form = if (method == SourceHttpMethod.POST_FORM) {
-                endpoint.formBody.map { (key, value) -> key to Templates.expand(value, requestVars) } + composed.formEntries
+                endpoint.formBody.map { (key, value) -> key to Templates.expand(value, urlAndFormVars) } + composed.formEntries
             } else {
                 null
             }
@@ -444,11 +445,11 @@ public class GenericSourceEngine(
             // and send it as the request body. Non-filter request vars are JSON-escaped; {queryJson} and
             // body-json filter vars are already JSON-encoded and must not be double-escaped.
             val jsonBody = if (method == SourceHttpMethod.POST_JSON && endpoint.jsonBody.isNotEmpty()) {
-                val jsonVars = buildMap(vars.size + composed.templateVars.size) {
+                val jsonVars = buildMap(vars.size + composed.jsonTemplateVars.size) {
                     for ((key, value) in vars) {
                         put(key, if (key == "queryJson") value else JsonEscape.escape(value))
                     }
-                    putAll(composed.templateVars)
+                    putAll(composed.jsonTemplateVars)
                 }
                 Templates.expand(endpoint.jsonBody, jsonVars)
             } else {
@@ -591,8 +592,16 @@ public class GenericSourceEngine(
     }
 
     private fun visitedKey(destination: HttpDestination): String {
-        val originPrefix = destination.originUrl()?.trimEnd('/')
-            ?: "${destination.scheme}://${destination.host.asciiLowercase()}"
+        val originPrefix = destination.originUrl()?.trimEnd('/') ?: run {
+            val defaultPort =
+                (destination.scheme == "https" && destination.port == 443) ||
+                    (destination.scheme == "http" && destination.port == 80)
+            if (defaultPort) {
+                "${destination.scheme}://${destination.host.asciiLowercase()}"
+            } else {
+                "${destination.scheme}://${destination.host.asciiLowercase()}:${destination.port}"
+            }
+        }
         val querySuffix = destination.query?.let { "?$it" }.orEmpty()
         val fragmentSuffix = destination.fragment?.let { "#$it" }.orEmpty()
         return "$originPrefix${destination.path}$querySuffix$fragmentSuffix"
@@ -951,7 +960,7 @@ public class GenericSourceEngine(
         baseUrl: String,
         precomputedCaptured: Map<String, String>,
     ): SourceEngineResult<List<SourceChapter>> {
-        if (endpoint.pageParam in Templates.RESERVED_CHAPTER_PAGE_PARAMS || endpoint.pageStart < 0) {
+        if (endpoint.pageParam in Templates.RESERVED_CHAPTER_PAGE_PARAMS || endpoint.pageStart !in 0..MAX_PAGE_START) {
             return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
         }
         if (endpoint.pageParam.isEmpty()) {
@@ -959,12 +968,12 @@ public class GenericSourceEngine(
                 chaptersFrom(Extractor.parse(resp.body, baseUrl, endpoint, extractionPlans), baseUrl).orderedChapters()
             }
         }
-        val startPage = endpoint.pageStart
-        val safetyCap = 200
-        val lastAllowedPage = startPage + safetyCap - 1
+        val startPage = endpoint.pageStart.toLong()
+        val safetyCap = 200L
+        val lastAllowedPage = startPage + safetyCap - 1L
 
         val firstPageResult = when (
-            val res = fetchChapterPage(endpoint, baseVars, baseUrl, precomputedCaptured, startPage)
+            val res = fetchChapterPage(endpoint, baseVars, baseUrl, precomputedCaptured, startPage.toInt())
         ) {
             is SourceEngineResult.Failure -> return res
             is SourceEngineResult.Success -> res.value
@@ -978,13 +987,14 @@ public class GenericSourceEngine(
 
         val initialMaxPage = firstPageResult.state.maxPage
         if (initialMaxPage != null) {
-            // Bounded parallel pagination when the widget exposes a numeric maxPage.
-            var maxPage: Int = initialMaxPage
-            var nextPage = startPage + 1
+            // Bounded parallel pagination chunked by CHAPTER_PAGE_CONCURRENCY so terminalEmpty
+            // or a page failure halts immediately without launching excess coroutines.
+            var maxPage: Long = initialMaxPage.toLong()
+            var nextPage: Long = startPage + 1L
             var lastHasNext = firstPageResult.state.hasNext
             while (nextPage <= minOf(maxPage, lastAllowedPage)) {
-                val waveEnd = minOf(maxPage, lastAllowedPage)
-                val wavePages = (nextPage..waveEnd).toList()
+                val waveEnd = minOf(nextPage + CHAPTER_PAGE_CONCURRENCY - 1L, minOf(maxPage, lastAllowedPage))
+                val wavePages = (nextPage..waveEnd).map { it.toInt() }
                 when (
                     val wave = fetchChapterPagesParallel(
                         endpoint = endpoint,
@@ -1003,13 +1013,13 @@ public class GenericSourceEngine(
                                 break
                             }
                             all += pageResult.chapters
-                            pageResult.state.maxPage?.let { discovered ->
+                            pageResult.state.maxPage?.toLong()?.let { discovered ->
                                 if (discovered > maxPage) maxPage = discovered
                             }
                             lastHasNext = pageResult.state.hasNext
                         }
                         if (hitTerminalEmpty) break
-                        nextPage = waveEnd + 1
+                        nextPage = waveEnd + 1L
                         if (nextPage > lastAllowedPage && (lastHasNext || maxPage > lastAllowedPage)) {
                             return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
                         }
@@ -1024,9 +1034,9 @@ public class GenericSourceEngine(
         }
 
         // Sequential loop for boolean has_next / cursor-presence pagination.
-        var page = startPage + 1
+        var page = startPage + 1L
         while (page <= lastAllowedPage) {
-            when (val res = fetchChapterPage(endpoint, baseVars, baseUrl, precomputedCaptured, page)) {
+            when (val res = fetchChapterPage(endpoint, baseVars, baseUrl, precomputedCaptured, page.toInt())) {
                 is SourceEngineResult.Failure -> return res
                 is SourceEngineResult.Success -> {
                     val pageResult = res.value
@@ -1316,39 +1326,28 @@ public class GenericSourceEngine(
         val trimmed = value.trim()
         if (trimmed.isEmpty()) return ""
         val normalized = if (encodePathSpaces) HttpDestination.encodeExtractedImagePathSpaces(trimmed) else trimmed
-        val candidate = when {
-            normalized.startsWith("http://", ignoreCase = true) || normalized.startsWith("https://", ignoreCase = true) -> normalized
-            normalized.startsWith("///") -> return ""
-            normalized.startsWith("//") -> "https:$normalized"
-            else -> {
-                val beforeBoundary = normalized.substringBefore('/').substringBefore('?').substringBefore('#')
-                val colon = beforeBoundary.indexOf(':')
-                if (colon >= 0) {
-                    val candidateScheme = beforeBoundary.substring(0, colon)
-                    if (candidateScheme.isNotEmpty() &&
-                        candidateScheme.first().let { it in 'a'..'z' || it in 'A'..'Z' } &&
-                        candidateScheme.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "+-." }
-                    ) {
-                        return ""
-                    }
-                }
-                if (normalized.startsWith("/")) {
-                    originOf(base) + normalized
-                } else {
-                    "${base.trim().trimEnd('/')}/$normalized"
-                }
-            }
+        if (normalized.startsWith("///")) return ""
+        val baseTrimmed = base.trim()
+        val parsedBase = if (
+            normalized.startsWith("http://", ignoreCase = true) ||
+            normalized.startsWith("https://", ignoreCase = true) ||
+            normalized.startsWith("//") ||
+            normalized.startsWith("/") ||
+            normalized.startsWith("?") ||
+            normalized.startsWith("#")
+        ) {
+            HttpDestination.parse(baseTrimmed)
+        } else {
+            HttpDestination.parse("${baseTrimmed.trimEnd('/')}/")
         }
-        return HttpDestination.parse(candidate)?.url ?: ""
-    }
-
-    private fun originOf(base: String): String {
-        val trimmedBase = base.trim().trimEnd('/')
-        val schemeEnd = trimmedBase.indexOf("://")
-        if (schemeEnd < 0) return trimmedBase
-        val authorityStart = schemeEnd + 3
-        val pathStart = trimmedBase.indexOfAny(charArrayOf('/', '?', '#'), startIndex = authorityStart)
-        return if (pathStart < 0) trimmedBase else trimmedBase.substring(0, pathStart)
+        if (parsedBase != null) {
+            return parsedBase.resolve(normalized)?.url ?: ""
+        }
+        return if (normalized.startsWith("http://", ignoreCase = true) || normalized.startsWith("https://", ignoreCase = true)) {
+            HttpDestination.parse(normalized)?.url ?: ""
+        } else {
+            ""
+        }
     }
 
     private fun extractItemId(itemUrl: String): String {
@@ -1388,6 +1387,7 @@ public class GenericSourceEngine(
         private const val MAX_GET_SENDS: Int = 20
         private const val MAX_POST_REDIRECTS: Int = 3
         private const val CHAPTER_PAGE_CONCURRENCY: Int = 3
+        private const val MAX_PAGE_START: Int = 1000
         private const val MAX_ERROR_CAUSE_DEPTH: Int = 8
         private val GET_REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
         private val POST_REDIRECT_STATUSES = setOf(301, 302, 307, 308)
@@ -1409,6 +1409,6 @@ public class GenericSourceEngine(
             "could not connect to the server",
             "network connection was lost",
         )
-        private val OFFLINE_ERROR_CODES = listOf("-1009", "-1003", "-1004", "-1005")
+        private val OFFLINE_ERROR_CODES = listOf("-1009", "-1003", "-1004", "-1005", "-1006", "-1018", "-1020")
     }
 }

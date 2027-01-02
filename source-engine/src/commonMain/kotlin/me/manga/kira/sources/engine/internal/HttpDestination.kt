@@ -11,6 +11,7 @@ internal class HttpDestination private constructor(
     val url: String,
     val scheme: String,
     val host: String,
+    val port: Int,
     val credentialOrigin: CredentialOrigin?,
     private val reference: HttpReference,
 ) {
@@ -94,7 +95,7 @@ internal class HttpDestination private constructor(
                 if (digits.isEmpty() || digits.any { it !in '0'..'9' }) return null
                 digits.toIntOrNull()?.takeIf { it in 1..65_535 } ?: return null
             }
-            return HttpDestination(url, scheme, host, credentialHost?.let { CredentialOrigin(scheme, it, port) }, reference)
+            return HttpDestination(url, scheme, host, port, credentialHost?.let { CredentialOrigin(scheme, it, port) }, reference)
         }
 
         /** Page extraction may keep its existing relative-base rules, but not repair an unsafe URI. */
@@ -142,20 +143,151 @@ internal class HttpDestination private constructor(
 
         /**
          * Bare ASCII DNS suffix with at least 2 labels (e.g. `mangalik.net`). Rejects wildcards,
-         * schemes, ports, paths, trailing/leading dots, non-ASCII labels, single-label TLDs, and IP literals.
+         * schemes, ports, paths, trailing/leading dots, non-ASCII labels, single-label TLDs, IP
+         * literals, multi-label public suffixes (e.g. `co.uk`, `com.au`), and shared multi-tenant
+         * cloud/hosting/CDN domains (e.g. `github.io`, `pages.dev`, `cloudfront.net`).
          */
         fun isValidDomainSuffix(suffix: String): Boolean {
             if (suffix.isEmpty() || suffix.any { it in ":/?#@\\%*" || it.isWhitespace() || it.code <= 0x20 || it.code >= 0x7F }) {
                 return false
             }
             if (!isCredentialDnsName(suffix) || isCanonicalIpv4(suffix)) return false
-            val labels = suffix.split('.')
+            val lower = suffix.asciiLowercase()
+            val labels = lower.split('.')
             if (labels.size < 2) return false
-            val lastLabel = labels.last().asciiLowercase()
+            val lastLabel = labels.last()
             val numericTld = lastLabel.all { it in '0'..'9' } ||
                 (lastLabel.startsWith("0x") && lastLabel.length > 2 && lastLabel.drop(2).all { it.isAsciiHex() })
-            return !numericTld
+            if (numericTld) return false
+            if (lower in DISALLOWED_DOMAIN_SUFFIXES) return false
+            return true
         }
+
+        /**
+         * True iff [host] is forbidden for untrusted external configs: IPv4/IPv6 literals,
+         * `localhost`, `*.localhost`, `.local`, `.internal`, `.arpa`, single-label hosts, or
+         * non-ASCII / non-canonical DNS names.
+         */
+        fun isDisallowedUntrustedHost(host: String): Boolean {
+            if (host.isBlank()) return true
+            if (host.startsWith('[') || isCanonicalIpv4(host)) return true
+            if (!isDnsHost(host)) return true
+            val lower = host.asciiLowercase()
+            val labels = lower.split('.')
+            if (labels.size < 2) return true
+            if (lower == "localhost" || lower.endsWith(".localhost")) return true
+            val tld = labels.last()
+            if (tld in RESERVED_UNTRUSTED_TLDS) return true
+            return false
+        }
+
+        /**
+         * Best-effort registrable domain (eTLD+1) for an ASCII DNS host, aware of multi-label
+         * public suffixes and multi-tenant hosting domains in [DISALLOWED_DOMAIN_SUFFIXES].
+         */
+        fun registrableDomain(host: String): String? {
+            if (!isDnsHost(host)) return null
+            val lower = host.asciiLowercase()
+            val labels = lower.split('.')
+            if (labels.size < 2) return null
+            if (labels.size >= 3) {
+                val lastThree = "${labels[labels.size - 3]}.${labels[labels.size - 2]}.${labels[labels.size - 1]}"
+                if (lastThree in DISALLOWED_DOMAIN_SUFFIXES) {
+                    return if (labels.size >= 4) {
+                        "${labels[labels.size - 4]}.$lastThree"
+                    } else {
+                        null
+                    }
+                }
+            }
+            val lastTwo = "${labels[labels.size - 2]}.${labels[labels.size - 1]}"
+            if (lastTwo in DISALLOWED_DOMAIN_SUFFIXES) {
+                return if (labels.size >= 3) {
+                    "${labels[labels.size - 3]}.$lastTwo"
+                } else {
+                    null
+                }
+            }
+            return lastTwo
+        }
+
+        private val RESERVED_UNTRUSTED_TLDS = setOf(
+            "localhost",
+            "local",
+            "internal",
+            "arpa",
+            "localdomain",
+            "intranet",
+            "lan",
+            "corp",
+            "private",
+        )
+
+        private val DISALLOWED_DOMAIN_SUFFIXES = setOf(
+            // Common multi-label public suffixes (ccSLDs)
+            "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",
+            "com.au", "org.au", "net.au", "edu.au", "gov.au",
+            "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+            "com.br", "org.br", "net.br", "gov.br",
+            "co.nz", "org.nz", "net.nz",
+            "co.za", "org.za", "net.za",
+            "com.mx", "org.mx",
+            "com.cn", "org.cn", "net.cn", "gov.cn",
+            "com.tr", "org.tr", "net.tr",
+            "com.sa", "org.sa", "net.sa",
+            "com.eg", "org.eg", "net.eg",
+            "co.in", "org.in", "net.in",
+            "com.sg", "com.hk", "com.tw", "co.kr",
+            "com.ar", "com.co", "com.pe", "com.my", "com.ph", "com.vn",
+            "co.id", "co.th", "co.il", "com.ua", "com.pl",
+            "com.ng", "com.pk", "com.bd",
+            "com.kw", "com.qa", "com.bh", "com.om", "com.jo", "com.lb", "co.ke",
+            "eu.org",
+            // Shared multi-tenant cloud / hosting / CDN domains
+            "github.io",
+            "githubusercontent.com",
+            "pages.dev",
+            "workers.dev",
+            "r2.dev",
+            "cloudfront.net",
+            "amazonaws.com",
+            "s3.amazonaws.com",
+            "b-cdn.net",
+            "netlify.app",
+            "vercel.app",
+            "herokuapp.com",
+            "appspot.com",
+            "azurewebsites.net",
+            "web.app",
+            "firebaseapp.com",
+            "fly.dev",
+            "onrender.com",
+            "glitch.me",
+            "blogspot.com",
+            "wordpress.com",
+            "tumblr.com",
+            "wasabisys.com",
+            "backblazeb2.com",
+            "digitaloceanspaces.com",
+            "storage.googleapis.com",
+            "blob.core.windows.net",
+            "fastly.net",
+            "akamaized.net",
+            "jsdelivr.net",
+            "unpkg.com",
+            "ngrok.io",
+            "ngrok-free.app",
+            "trycloudflare.com",
+            "repl.co",
+            "replit.dev",
+            "railway.app",
+            "surge.sh",
+            "gitlab.io",
+            "bitbucket.io",
+            "deno.dev",
+            "supabase.co",
+            "supabase.in",
+        )
 
         /** True iff [host] is a canonical ASCII DNS hostname (not an IPv4 or bracketed IPv6 literal). */
         fun isDnsHost(host: String): Boolean =

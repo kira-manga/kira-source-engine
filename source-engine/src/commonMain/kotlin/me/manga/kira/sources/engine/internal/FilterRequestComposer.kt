@@ -18,8 +18,10 @@ internal data class ComposedFilters(
     val formEntries: List<Pair<String, String>> = emptyList(),
     /** Headers merged OVER the computed request headers (filter wins on same name). */
     val headerEntries: Map<String, String> = emptyMap(),
-    /** Extra template vars for `path` (percent-encoded) and `body-json` (JSON-escaped/array) targets. */
-    val templateVars: Map<String, String> = emptyMap(),
+    /** Extra template vars for `path` targets (percent-encoded, bound only to URL / form surfaces). */
+    val pathTemplateVars: Map<String, String> = emptyMap(),
+    /** Extra template vars for `body-json` targets (JSON-escaped / JSON array, bound only to jsonBody). */
+    val jsonTemplateVars: Map<String, String> = emptyMap(),
 ) {
     companion object {
         val EMPTY = ComposedFilters()
@@ -64,13 +66,14 @@ internal object FilterRequestComposer {
         val queryPairs = mutableListOf<Pair<String, String>>()
         val formEntries = mutableListOf<Pair<String, String>>()
         val headerEntries = LinkedHashMap<String, String>()
-        val templateVars = LinkedHashMap<String, String>()
+        val pathTemplateVars = LinkedHashMap<String, String>()
+        val jsonTemplateVars = LinkedHashMap<String, String>()
 
         for (filter in applicable) {
             val request = filter.request
             if (!evaluator.isVisible(filter.id)) {
                 if (request.target == "body-json") {
-                    templateVars[request.param] = if (request.encode == "json-array") "[]" else ""
+                    jsonTemplateVars[request.param] = if (request.encode == "json-array") "[]" else ""
                 }
                 continue
             }
@@ -83,8 +86,8 @@ internal object FilterRequestComposer {
                 when (request.target) {
                     // Placeholder holes can never be omitted — deterministic empty expansions.
                     // (`path` is validator-guaranteed a non-empty default; this is the defensive floor.)
-                    "path" -> templateVars[request.param] = ""
-                    "body-json" -> templateVars[request.param] = if (request.encode == "json-array") "[]" else ""
+                    "path" -> pathTemplateVars[request.param] = ""
+                    "body-json" -> jsonTemplateVars[request.param] = if (request.encode == "json-array") "[]" else ""
                     "header" -> if (!request.omitIfEmpty) {
                         if (!HeaderNamePolicy.isHttpFieldName(request.param) ||
                             HeaderNamePolicy.isForbidden(request.param) ||
@@ -127,10 +130,10 @@ internal object FilterRequestComposer {
                     if (encodedSegment == "." || encodedSegment == "..") {
                         return SourceEngineResult.Failure(SourceEngineError.InvalidResponse)
                     }
-                    templateVars[request.param] = encodedSegment
+                    pathTemplateVars[request.param] = encodedSegment
                 }
                 "body-json" ->
-                    templateVars[request.param] =
+                    jsonTemplateVars[request.param] =
                         if (request.encode == "json-array") {
                             values.joinToString(",", prefix = "[", postfix = "]") { "\"${JsonEscape.escape(it)}\"" }
                         } else {
@@ -144,7 +147,8 @@ internal object FilterRequestComposer {
                 queryPairs = queryPairs,
                 formEntries = formEntries,
                 headerEntries = headerEntries,
-                templateVars = templateVars,
+                pathTemplateVars = pathTemplateVars,
+                jsonTemplateVars = jsonTemplateVars,
             ),
         )
     }

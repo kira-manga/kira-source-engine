@@ -42,8 +42,13 @@ class SourceHeaderPolicyTest {
         val foreign = listOf("http://img.test/page", "http://extra.test/page", "http://other.test/page")
         for (url in trusted) assertEquals(headers, policy.selected(url))
         for (url in foreign) assertEquals(emptyMap(), policy.selected(url))
-        // HTTP:80 -> HTTPS:443 upgrade is Tier B only: strips Tier A credentials and non-URL Referer, keeps Tier B headers.
-        assertEquals(mapOf("X-Fixture" to "synthetic"), policy.selected("https://api.test/page"))
+        // HTTP:80 -> HTTPS:443 upgrade is Tier B only: strict allowlist strips credentials, custom X-Fixture, and invalid Referer.
+        assertEquals(emptyMap(), policy.selected("https://api.test/page"))
+        val withPublic = headers + mapOf("User-Agent" to "KiraTest/1.0", "Referer" to "https://api.test/manga/1")
+        assertEquals(
+            mapOf("User-Agent" to "KiraTest/1.0", "Referer" to "https://api.test/"),
+            policy.headersFor(assertNotNull(HttpDestination.parse("https://api.test/page")), withPublic),
+        )
         assertEquals(headers, SourceHeaderPolicy("http://api.test", "https://img.test", emptyList()).selected("https://img.test/page"))
     }
 
