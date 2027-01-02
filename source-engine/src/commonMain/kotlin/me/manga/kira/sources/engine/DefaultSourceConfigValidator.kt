@@ -416,14 +416,18 @@ public class DefaultSourceConfigValidator public constructor(
                     if (pattern.length > maxRegexPatternLength) {
                         errors += "$tag field '$key' transform '${transform.fn}' regex pattern exceeds maximum length of $maxRegexPatternLength"
                     } else if (pattern.isNotEmpty()) {
-                        val safetyReason = RegexSafety.checkPortableRegex(pattern)
-                        if (safetyReason != null) {
-                            errors += "$tag field '$key' transform '${transform.fn}' has an unsafe or non-portable regex pattern ($safetyReason)"
-                        } else {
+                        val compiles =
                             try {
                                 Regex(pattern)
+                                true
                             } catch (_: Exception) {
                                 errors += "$tag field '$key' transform '${transform.fn}' has an invalid regex pattern"
+                                false
+                            }
+                        if (compiles) {
+                            val safetyReason = RegexSafety.checkPortableRegex(pattern)
+                            if (safetyReason != null) {
+                                errors += "$tag field '$key' transform '${transform.fn}' has an unsafe or non-portable regex pattern ($safetyReason)"
                             }
                         }
                     }
