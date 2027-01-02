@@ -1,6 +1,5 @@
 package me.manga.kira.source.engine
 
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import me.manga.kira.source.contracts.SourceEngineResult
 import me.manga.kira.source.contracts.SourceChapter

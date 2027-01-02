@@ -39,13 +39,21 @@ public class SourceDeclarationCapabilities(
     private val strategies: StrategyRegistry = DefaultStrategyRegistry(),
 ) {
     public fun validate(source: SourceConfig): List<SourceDeclarationFinding> =
-        if (source.engine != "generic") emptyList() else Inspection(source, strategies).validate()
+        validate(source, SourceTrustProfile.TRUSTED_OFFICIAL)
+
+    internal fun validate(
+        source: SourceConfig,
+        trustProfile: SourceTrustProfile,
+    ): List<SourceDeclarationFinding> =
+        if (source.engine != "generic") emptyList() else Inspection(source, strategies, trustProfile).validate()
 
     private class Inspection(
         private val source: SourceConfig,
         private val strategies: StrategyRegistry,
+        private val trustProfile: SourceTrustProfile,
     ) {
         private val findings = linkedSetOf<SourceDeclarationFinding>()
+        private val isUntrusted = trustProfile == SourceTrustProfile.UNTRUSTED_EXTERNAL
 
         fun validate(): List<SourceDeclarationFinding> {
             source.imageHeaders.values.forEachIndexed { index, value ->
@@ -59,36 +67,49 @@ public class SourceDeclarationCapabilities(
                 val endpoint = source.endpoints[verb] ?: continue
                 val path = "endpoints[$verb]"
                 val templates = requestTemplates(endpoint, path)
-                val variables = Templates.REQUEST_VARIABLES.toMutableSet()
-                if (verb != "pages") variables.remove("chapterId")
+                val baseVariables = Templates.REQUEST_VARIABLES.toMutableSet()
+                if (verb != "pages") baseVariables.remove("chapterId")
+                if (verb == "chapters" && Templates.isVariableName(endpoint.pageParam)) {
+                    baseVariables += endpoint.pageParam
+                }
+                val pathFilterVariables = linkedSetOf<String>()
+                val jsonFilterVariables = linkedSetOf<String>()
                 if (verb in LIST_VERBS) {
                     source.filters.filter { verb in it.appliesTo }.forEach { filter ->
-                        if (filter.request.target in PLACEHOLDER_TARGETS) variables += filter.request.param
+                        when (filter.request.target) {
+                            "path" -> pathFilterVariables += filter.request.param
+                            "body-json" -> jsonFilterVariables += filter.request.param
+                        }
                     }
                 }
-                if (verb == "chapters" && Templates.isVariableName(endpoint.pageParam)) {
-                    variables += endpoint.pageParam
+                templates.forEach { surface ->
+                    val surfaceVars = when (surface.kind) {
+                        RequestSurfaceKind.URL, RequestSurfaceKind.FORM -> baseVariables + pathFilterVariables
+                        RequestSurfaceKind.JSON_BODY -> baseVariables + jsonFilterVariables
+                    }
+                    template(surface.value, surfaceVars, surface.path)
                 }
-                templates.forEach { (fieldPath, value) -> template(value, variables, fieldPath) }
                 endpoint.headers.values.forEachIndexed { index, value ->
                     template(value, Templates.FIELD_VARIABLES, "$path.headers[$index].value")
                 }
-                pagination(verb, endpoint, path, templates.map { it.second })
+                pagination(verb, endpoint, path, templates.map { it.value })
                 endpointLocators(verb, endpoint, path)
                 fields(verb, endpoint)
             }
             return findings.toList()
         }
 
-        private fun requestTemplates(endpoint: EndpointSpec, path: String): List<Pair<String, String>> = buildList {
-            add("$path.url" to endpoint.url)
+        private fun requestTemplates(endpoint: EndpointSpec, path: String): List<RequestSurface> = buildList {
+            add(RequestSurface(RequestSurfaceKind.URL, "$path.url", endpoint.url))
             // Match methodOf/runRequest: keys, headers, and inactive bodies are not interpolated.
             when (endpoint.method.lowercase()) {
                 "post-form", "post_form", "postform" -> endpoint.formBody.values.forEachIndexed { index, value ->
-                    add("$path.formBody[$index].value" to value)
+                    add(RequestSurface(RequestSurfaceKind.FORM, "$path.formBody[$index].value", value))
                 }
                 "post-json", "post_json", "postjson" -> {
-                    if (endpoint.jsonBody.isNotEmpty()) add("$path.jsonBody" to endpoint.jsonBody)
+                    if (endpoint.jsonBody.isNotEmpty()) {
+                        add(RequestSurface(RequestSurfaceKind.JSON_BODY, "$path.jsonBody", endpoint.jsonBody))
+                    }
                 }
                 else -> Unit
             }
@@ -145,7 +166,12 @@ public class SourceDeclarationCapabilities(
         private fun endpointLocators(verb: String, endpoint: EndpointSpec, path: String) {
             val html = Extractor.isHtml(endpoint)
             if (endpoint.format == "script-json") {
-                css("script#${endpoint.scriptId.ifEmpty { "__NEXT_DATA__" }}", "$path.scriptId")
+                val effectiveScriptId = endpoint.scriptId.ifEmpty { "__NEXT_DATA__" }
+                if (!Extractor.VALID_SCRIPT_ID.matches(effectiveScriptId)) {
+                    finding("locator.css.unsupported", "$path.scriptId", "scriptId must match [A-Za-z0-9_-]{1,64}.")
+                } else {
+                    css("script#$effectiveScriptId", "$path.scriptId")
+                }
             }
             // Details uses the whole response; its root/listSelector is not a detail-field scope.
             if (verb != "details") {
@@ -291,6 +317,14 @@ public class SourceDeclarationCapabilities(
 
         private fun css(value: String, path: String, allowEmpty: Boolean = false, allowBlank: Boolean = false) {
             if ((allowEmpty && value.isEmpty()) || (allowBlank && value.isBlank())) return
+            if (isUntrusted && value.length > UNTRUSTED_MAX_CSS_SELECTOR_LENGTH) {
+                finding("locator.css.unsupported", path, "Selector exceeds maximum length for untrusted sources.")
+                return
+            }
+            if (isUntrusted && Extractor.containsCssRegexPseudoSelector(value)) {
+                finding("locator.css.unsupported", path, "Regex CSS selectors are not permitted for untrusted sources.")
+                return
+            }
             if (!Extractor.isSupportedSelector(value)) {
                 finding("locator.css.unsupported", path, "Selector is not accepted by the executor's CSS parser.")
             }
@@ -303,10 +337,18 @@ public class SourceDeclarationCapabilities(
 
     private enum class FieldMode { SCALAR, DATE, LIST, INLINE_LIST }
 
+    private enum class RequestSurfaceKind { URL, FORM, JSON_BODY }
+
+    private data class RequestSurface(
+        val kind: RequestSurfaceKind,
+        val path: String,
+        val value: String,
+    )
+
     private companion object {
         val ENDPOINT_VERBS = listOf("home", "featured", "search", "details", "chapters", "pages")
         val LIST_VERBS = setOf("home", "featured", "search")
-        val PLACEHOLDER_TARGETS = setOf("path", "body-json")
         val DIRECT_ROOT_TOKEN = Regex("""\{root:[^{}]*\}""")
+        const val UNTRUSTED_MAX_CSS_SELECTOR_LENGTH = 256
     }
 }

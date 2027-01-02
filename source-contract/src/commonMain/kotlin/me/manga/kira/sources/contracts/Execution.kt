@@ -9,8 +9,9 @@ import kotlinx.datetime.LocalDate
  * Each [execute] sends to exactly one HTTP destination/hop. Implementations MUST NOT automatically
  * follow redirects, replay a request to another destination, or reattach stored source headers that
  * the engine withheld. Ordinary same-target connection retries are allowed. The engine alone owns
- * bounded GET redirects and header selection before each hop; POST bodies must not be redirected.
- * An adapter that silently follows redirects violates this contract even if it reports finalUrl.
+ * bounded GET redirects, strictly same-origin POST replay (`307`/`308` and trailing-slash
+ * `301`/`302`), and header selection before each hop. An adapter that silently follows redirects
+ * violates this contract even if it reports finalUrl.
  */
 public fun interface SourceTransport {
     public suspend fun execute(request: SourceRequest): SourceResponse

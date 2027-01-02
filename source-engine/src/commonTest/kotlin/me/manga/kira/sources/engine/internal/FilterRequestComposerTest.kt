@@ -238,9 +238,11 @@ class FilterRequestComposerTest {
         val result = composed(filters)
         assertEquals(listOf("vars[meta_key]" to "latest"), result.formEntries)
         assertEquals(mapOf("X-Lang" to "en"), result.headerEntries)
-        // path values are percent-encoded at composition (they land inside the URL template)
-        assertEquals("man%20ga", result.templateVars["section_seg"])
-        assertEquals("""["action","drama"]""", result.templateVars["genres_json"])
+        // path values are percent-encoded into pathTemplateVars; body-json values stay isolated in jsonTemplateVars.
+        assertEquals("man%20ga", result.pathTemplateVars["section_seg"])
+        assertEquals(null, result.pathTemplateVars["genres_json"])
+        assertEquals("""["action","drama"]""", result.jsonTemplateVars["genres_json"])
+        assertEquals(null, result.jsonTemplateVars["section_seg"])
     }
 
     @Test
@@ -253,11 +255,12 @@ class FilterRequestComposerTest {
                 request = FilterRequestSpec(target = "body-json", param = "name_json"),
             )
         val quoted = composed(listOf(name), selections("name" to listOf("he said \"hi\"")))
-        assertEquals("he said \\\"hi\\\"", quoted.templateVars["name_json"])
+        assertEquals("he said \\\"hi\\\"", quoted.jsonTemplateVars["name_json"])
+        assertEquals(emptyMap(), quoted.pathTemplateVars)
         // empty json-array hole expands to [] (a template hole cannot be omitted)
         val emptyArray =
             genres("json-array").copy(request = FilterRequestSpec(target = "body-json", param = "g", encode = "json-array"))
-        assertEquals("[]", composed(listOf(emptyArray)).templateVars["g"])
+        assertEquals("[]", composed(listOf(emptyArray)).jsonTemplateVars["g"])
     }
 
     @Test
@@ -489,8 +492,9 @@ class FilterRequestComposerTest {
                 visibleWhen = listOf(FilterConditionSpec("mode", listOf("true"))),
             )
         val result = composed(listOf(mode, hiddenArray, hiddenScalar))
-        assertEquals("[]", result.templateVars["genres_json"])
-        assertEquals("", result.templateVars["author_json"])
+        assertEquals("[]", result.jsonTemplateVars["genres_json"])
+        assertEquals("", result.jsonTemplateVars["author_json"])
+        assertEquals(emptyMap(), result.pathTemplateVars)
     }
 
     @Test
@@ -542,20 +546,20 @@ class FilterRequestComposerTest {
             genres("csv", defaults = listOf("action", "drama")).copy(
                 request = FilterRequestSpec(target = "path", param = "g_seg", encode = "csv", delimiter = "|"),
             )
-        assertEquals("action%7Cdrama", composed(listOf(pipedPath)).templateVars["g_seg"])
+        assertEquals("action%7Cdrama", composed(listOf(pipedPath)).pathTemplateVars["g_seg"])
 
         val commaPath =
             genres("csv", defaults = listOf("action", "drama")).copy(
                 request = FilterRequestSpec(target = "path", param = "g_seg", encode = "csv", delimiter = ","),
             )
-        assertEquals("action,drama", composed(listOf(commaPath)).templateVars["g_seg"])
+        assertEquals("action,drama", composed(listOf(commaPath)).pathTemplateVars["g_seg"])
 
         // Multiselect with encode="single" emits only the first selected option.
         val singleMultiPath =
             genres("single", defaults = listOf("action", "drama")).copy(
                 request = FilterRequestSpec(target = "path", param = "g_seg", encode = "single"),
             )
-        assertEquals("action", composed(listOf(singleMultiPath)).templateVars["g_seg"])
+        assertEquals("action", composed(listOf(singleMultiPath)).pathTemplateVars["g_seg"])
     }
 
     @Test

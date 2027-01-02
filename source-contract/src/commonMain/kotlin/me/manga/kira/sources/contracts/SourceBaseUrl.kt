@@ -30,7 +30,7 @@ public fun sourceBaseUrlHost(value: String): String? {
     if (firstHash >= 0 && value.indexOf('#', startIndex = firstHash + 1) >= 0) return null
     val schemeEnd = value.indexOf("://")
     val hasScheme = schemeEnd > 0
-    val scheme = if (hasScheme) value.substring(0, schemeEnd).lowercase() else ""
+    val scheme = if (hasScheme) value.substring(0, schemeEnd).asciiLowercase() else ""
     val authority =
         if (hasScheme) {
             value
@@ -49,7 +49,7 @@ public fun sourceBaseUrlHost(value: String): String? {
             authority.startsWith('[') -> bracketedHost(authority)
             else -> domainHost(authority)
         }
-    return host?.lowercase()?.takeIf { it.isNotBlank() }
+    return host?.asciiLowercase()?.takeIf { it.isNotBlank() }
 }
 
 public fun isValidSourceBaseUrl(value: String): Boolean =
@@ -81,7 +81,7 @@ private fun domainHost(authority: String): String? {
     ) {
         return null
     }
-    val lastLabel = labels.last().lowercase()
+    val lastLabel = labels.last().asciiLowercase()
     val numericLooking = lastLabel.all { it in '0'..'9' } ||
         (lastLabel.startsWith("0x") && lastLabel.drop(2).all { it.isAsciiHex() })
     if (numericLooking && !isCanonicalIpv4(host)) return null
@@ -132,6 +132,12 @@ private fun isIpv6Literal(literal: String): Boolean {
 private fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
 
 private fun Char.isAsciiHex(): Boolean = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
+
+internal fun String.asciiLowercase(): String = buildString(length) {
+    for (char in this@asciiLowercase) {
+        append(if (char in 'A'..'Z') char + ('a' - 'A') else char)
+    }
+}
 
 private const val SCHEME_SEPARATOR_LENGTH = 3
 private const val MIN_PORT = 1

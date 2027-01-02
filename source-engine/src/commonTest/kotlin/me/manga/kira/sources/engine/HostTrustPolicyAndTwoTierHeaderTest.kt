@@ -36,6 +36,8 @@ class HostTrustPolicyAndTwoTierHeaderTest {
         "Sec-Fetch-Dest" to "image",
     )
 
+    private val expectedTierAHeaders = fullHeaders.filterKeys { !it.equals("Proxy-Authorization", ignoreCase = true) }
+
     private val expectedTierBHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 KiraTest",
         "Referer" to "https://mangalik.net/",
@@ -66,12 +68,13 @@ class HostTrustPolicyAndTwoTierHeaderTest {
         )
         val policy = HostTrustPolicy.fromConfig(config)
 
-        // Tier A exact origins receive full headers including credentials & full Referer.
+        // Tier A exact origins receive full non-forbidden headers including credentials & full Referer,
+        // while still stripping forbidden framing/routing headers like Proxy-Authorization.
         for (url in listOf("https://mangalik.net/api/x", "https://img.mangalik.net/1.webp", "https://exact.cdn.test/1.webp")) {
             assertEquals(HeaderTrustTier.CREDENTIAL, policy.trustTierFor(url), url)
             assertTrue(policy.isCredentialAuthorized(url), url)
             assertTrue(policy.isPublicTransportAuthorized(url), url)
-            assertEquals(fullHeaders, policy.headersFor(url, fullHeaders), url)
+            assertEquals(expectedTierAHeaders, policy.headersFor(url, fullHeaders), url)
         }
 
         // Tier B origins (suffixes + www. alias): ALL Tier A credentials stripped, Referer stripped to origin-only.

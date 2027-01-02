@@ -7,10 +7,13 @@ import me.manga.kira.source.contracts.model.FilterDefinition
 import me.manga.kira.source.contracts.model.IconSpec
 import me.manga.kira.source.contracts.model.SourceConfig
 import me.manga.kira.source.contracts.model.SourceConfigDocument
+import me.manga.kira.source.engine.internal.Extractor
 import me.manga.kira.source.engine.internal.FilterRequestComposer
 import me.manga.kira.source.engine.internal.HeaderNamePolicy
 import me.manga.kira.source.engine.internal.HttpDestination
+import me.manga.kira.source.engine.internal.RegexSafety
 import me.manga.kira.source.engine.internal.Templates
+import me.manga.kira.source.engine.internal.asciiLowercase
 
 /**
  * Schema + referential validator. Runs after signature verification, before any source is trusted.
@@ -22,10 +25,19 @@ import me.manga.kira.source.engine.internal.Templates
  *
  * Errors are collected (not fail-fast) and keyed by api so a whole batch can be diagnosed at once.
  */
-public class DefaultSourceConfigValidator(
+public class DefaultSourceConfigValidator public constructor(
     private val strategies: StrategyRegistry,
+    private val trustProfile: SourceTrustProfile,
 ) : SourceConfigValidator {
+    /** Binary-compatible 1-arg constructor defaulting to [SourceTrustProfile.TRUSTED_OFFICIAL]. */
+    public constructor(strategies: StrategyRegistry) : this(strategies, SourceTrustProfile.TRUSTED_OFFICIAL)
+
     private val declarationCapabilities = SourceDeclarationCapabilities(strategies)
+    private val isUntrusted: Boolean = trustProfile == SourceTrustProfile.UNTRUSTED_EXTERNAL
+    private val maxSources: Int = if (isUntrusted) UNTRUSTED_MAX_SOURCES else MAX_SOURCES
+    private val maxSourceComplexity: Long = if (isUntrusted) UNTRUSTED_MAX_SOURCE_COMPLEXITY else MAX_SOURCE_COMPLEXITY
+    private val maxRegexPatternLength: Int = if (isUntrusted) UNTRUSTED_MAX_REGEX_PATTERN_LENGTH else MAX_REGEX_PATTERN_LENGTH
+    private val maxPageStart: Int = if (isUntrusted) UNTRUSTED_MAX_PAGE_START else MAX_PAGE_START
 
     public override fun validate(document: SourceConfigDocument): ValidationResult {
         val errors = mutableListOf<String>()
@@ -52,8 +64,8 @@ public class DefaultSourceConfigValidator(
         document: SourceConfigDocument,
         errors: MutableList<String>,
     ): Boolean {
-        if (document.sources.size > MAX_SOURCES) {
-            errors += "document contains ${document.sources.size} sources; maximum is $MAX_SOURCES"
+        if (document.sources.size > maxSources) {
+            errors += "document contains ${document.sources.size} sources; maximum is $maxSources"
             return false
         }
 
@@ -84,8 +96,12 @@ public class DefaultSourceConfigValidator(
             bounded("blacklistGenres", source.blacklistGenres.size)
             bounded("previousHosts", source.previousHosts.size)
             bounded("previousImageHosts", source.previousImageHosts.size)
-            bounded("trustedHosts", source.trustedHosts.size)
-            bounded("trustedDomainSuffixes", source.trustedDomainSuffixes.size)
+            bounded("trustedHosts", source.trustedHosts.size, if (isUntrusted) UNTRUSTED_MAX_TRUSTED_HOSTS else MAX_COLLECTION_ENTRIES)
+            bounded(
+                "trustedDomainSuffixes",
+                source.trustedDomainSuffixes.size,
+                if (isUntrusted) UNTRUSTED_MAX_TRUSTED_DOMAIN_SUFFIXES else MAX_COLLECTION_ENTRIES,
+            )
             bounded("identityHosts", source.identityHosts.size)
             bounded("filters", source.filters.size, MAX_FILTERS)
 
@@ -102,7 +118,11 @@ public class DefaultSourceConfigValidator(
                 bounded("fields[].fallbackSelectors", field.fallbackSelectors.size)
                 bounded("fields[].lazyAttrChain", field.lazyAttrChain.size)
                 bounded("fields[].vars", field.vars.size)
-                bounded("fields[].transform", field.transform.size)
+                bounded(
+                    "fields[].transform",
+                    field.transform.size,
+                    if (isUntrusted) UNTRUSTED_MAX_TRANSFORM_STEPS else MAX_COLLECTION_ENTRIES,
+                )
                 complexity += field.fallbackSelectors.size + field.lazyAttrChain.size + field.vars.size + field.transform.size
                 field.transform.take(MAX_COLLECTION_ENTRIES).forEach { transform ->
                     bounded("fields[].transform[].args", transform.args.size)
@@ -121,8 +141,8 @@ public class DefaultSourceConfigValidator(
                     complexity += condition.anyOf.size
                 }
             }
-            if (complexity > MAX_SOURCE_COMPLEXITY) {
-                errors += "$tag complexity is $complexity entries; maximum is $MAX_SOURCE_COMPLEXITY"
+            if (complexity > maxSourceComplexity) {
+                errors += "$tag complexity is $complexity entries; maximum is $maxSourceComplexity"
                 valid = false
             }
             if (!valid) return false
@@ -139,11 +159,11 @@ public class DefaultSourceConfigValidator(
         if (source.api.isBlank()) errors += "a source has a blank api"
         if (!seenApis.add(source.api)) errors += "$tag duplicate api"
         if (source.language.isBlank()) errors += "$tag blank language"
-        if (!isValidAbsoluteHttpUrl(source.baseUrl)) {
-            errors += "$tag baseUrl must be an absolute http(s) URL"
+        if (!isValidBaseOrImageUrl(source.baseUrl, requireHttps = isUntrusted)) {
+            errors += "$tag baseUrl must be an absolute ${if (isUntrusted) "https" else "http(s)"} URL with a canonical host and no query or fragment"
         }
-        if (source.imageBase.isNotEmpty() && !isValidAbsoluteHttpUrl(source.imageBase)) {
-            errors += "$tag imageBase must be an absolute http(s) URL"
+        if (source.imageBase.isNotEmpty() && !isValidBaseOrImageUrl(source.imageBase, requireHttps = isUntrusted)) {
+            errors += "$tag imageBase must be an absolute ${if (isUntrusted) "https" else "http(s)"} URL with a canonical host and no query or fragment"
         }
         validateHeaderMap(tag, "headers", source.headers, errors)
         validateHeaderMap(tag, "imageHeaders", source.imageHeaders, errors)
@@ -153,7 +173,14 @@ public class DefaultSourceConfigValidator(
 
         val isGeneric = source.engine == "generic"
         val isLegacy = source.engine == "legacy" || source.engine.startsWith("kotlin:")
-        if (!isGeneric && !isLegacy) {
+        if (isUntrusted) {
+            if (!isGeneric) {
+                errors += "$tag untrusted external sources must use engine 'generic'"
+            }
+            if (source.enabled) {
+                errors += "$tag untrusted external sources must have enabled=false"
+            }
+        } else if (!isGeneric && !isLegacy) {
             errors += "$tag unknown engine '${source.engine}' (expected 'generic', 'legacy', or 'kotlin:<id>')"
         }
 
@@ -173,13 +200,16 @@ public class DefaultSourceConfigValidator(
         if (!strategies.hasPagination(source.pagination.type)) {
             errors += "$tag unknown pagination strategy '${source.pagination.type}'"
         }
+        if (source.pagination.start !in 0..maxPageStart) {
+            errors += "$tag pagination.start must be in 0..$maxPageStart"
+        }
         if (source.endpoints["home"] == null && source.endpoints["featured"] == null) {
             errors += "$tag generic source must define at least a 'home' or 'featured' endpoint"
         }
         validateEndpoints(source, tag, errors)
         validateFields(source, tag, errors)
         validateSearchFilters(source, tag, errors)
-        declarationCapabilities.validate(source).forEach { finding ->
+        declarationCapabilities.validate(source, trustProfile).forEach { finding ->
             errors += "$tag ${finding.path}: [${finding.code}] ${finding.message}"
         }
     }
@@ -195,10 +225,21 @@ public class DefaultSourceConfigValidator(
         if (source.lifecycle !in SUPPORTED_LIFECYCLES) {
             errors += "$tag unknown lifecycle '${source.lifecycle}' (expected one of $SUPPORTED_LIFECYCLES)"
         }
+        if (isUntrusted && source.lifecycle != "active") {
+            errors += "$tag untrusted external sources must have lifecycle 'active'"
+        }
+        if (isUntrusted) {
+            if (source.previousHosts.isNotEmpty()) {
+                errors += "$tag previousHosts is forbidden for untrusted external sources"
+            }
+            if (source.previousImageHosts.isNotEmpty()) {
+                errors += "$tag previousImageHosts is forbidden for untrusted external sources"
+            }
+        }
         validateHostList(tag, "previousHosts", source.previousHosts, errors)
         validateHostList(tag, "previousImageHosts", source.previousImageHosts, errors)
         validateHostList(tag, "trustedHosts", source.trustedHosts, errors, requireTrustedOrigin = true)
-        validateDomainSuffixList(tag, "trustedDomainSuffixes", source.trustedDomainSuffixes, errors)
+        validateDomainSuffixList(tag, "trustedDomainSuffixes", source.trustedDomainSuffixes, source, errors)
         validateHostList(tag, "identityHosts", source.identityHosts, errors)
         source.icon?.let { validateIcon(it, tag, errors) }
     }
@@ -211,10 +252,13 @@ public class DefaultSourceConfigValidator(
         tag: String,
         errors: MutableList<String>,
     ) {
+        if (isUntrusted && icon.resourceKey.isNotEmpty()) {
+            errors += "$tag icon resourceKey is forbidden for untrusted external sources"
+        }
         if (icon.resourceKey.isNotEmpty() && !icon.resourceKey.matches(ICON_RESOURCE_KEY)) {
             errors += "$tag icon resourceKey '${icon.resourceKey}' must match [a-z0-9_]{1,64}"
         }
-        if (icon.remoteUrl.isNotEmpty() && !isValidAbsoluteHttpUrl(icon.remoteUrl, requireHttps = true)) {
+        if (icon.remoteUrl.isNotEmpty() && !isValidAbsoluteHttpUrl(icon.remoteUrl, requireHttps = true, rejectUntrustedHost = isUntrusted)) {
             errors += "$tag icon remoteUrl must be an absolute https URL (no cleartext icons)"
         }
         if (icon.resourceKey.isEmpty() && icon.remoteUrl.isEmpty()) {
@@ -227,11 +271,52 @@ public class DefaultSourceConfigValidator(
         tag: String,
         errors: MutableList<String>,
     ) {
+        val declaredUntrustedOrigins = if (isUntrusted) {
+            buildSet {
+                HttpDestination.parse(source.baseUrl)?.credentialOrigin?.let(::add)
+                if (source.imageBase.isNotEmpty()) {
+                    HttpDestination.parse(source.imageBase)?.credentialOrigin?.let(::add)
+                }
+                source.trustedHosts.mapNotNull { HttpDestination.trustedHostOrigin(it) }.forEach(::add)
+            }
+        } else {
+            emptySet()
+        }
+
         for ((verb, spec) in source.endpoints) {
-            if (spec.singlePage && verb !in setOf("home", "featured", "search")) {
+            if (isUntrusted && verb !in KNOWN_ENDPOINT_VERBS) {
+                errors += "$tag unknown endpoint verb '$verb' is not allowed for untrusted external sources"
+            }
+            if (spec.singlePage && verb !in LIST_VERBS) {
                 errors += "$tag endpoint '$verb' singlePage is only supported for list feeds"
             }
+            if (spec.listFilters.isNotEmpty() && verb !in LIST_VERBS) {
+                errors += "$tag endpoint '$verb' listFilters are only supported for list feeds"
+            }
             if (spec.url.isBlank()) errors += "$tag endpoint '$verb' has a blank url"
+            if (isUntrusted) {
+                if (spec.url.length > UNTRUSTED_MAX_URL_LENGTH) {
+                    errors += "$tag endpoint '$verb' url exceeds maximum length of $UNTRUSTED_MAX_URL_LENGTH"
+                }
+                if (spec.jsonBody.length > UNTRUSTED_MAX_JSON_BODY_LENGTH) {
+                    errors += "$tag endpoint '$verb' jsonBody exceeds maximum length of $UNTRUSTED_MAX_JSON_BODY_LENGTH"
+                }
+                if (spec.listSelector.length > UNTRUSTED_MAX_CSS_SELECTOR_LENGTH) {
+                    errors += "$tag endpoint '$verb' listSelector exceeds maximum length of $UNTRUSTED_MAX_CSS_SELECTOR_LENGTH"
+                }
+                if (spec.listSelector.isNotEmpty() && Extractor.containsCssRegexPseudoSelector(spec.listSelector)) {
+                    errors += "$tag endpoint '$verb' listSelector uses forbidden CSS regex pseudo-selectors"
+                }
+                if (spec.lastPageLocator.length > UNTRUSTED_MAX_CSS_SELECTOR_LENGTH) {
+                    errors += "$tag endpoint '$verb' lastPageLocator exceeds maximum length of $UNTRUSTED_MAX_CSS_SELECTOR_LENGTH"
+                }
+                if (Extractor.isHtml(spec) && Extractor.containsCssRegexPseudoSelector(spec.lastPageLocator)) {
+                    errors += "$tag endpoint '$verb' lastPageLocator uses forbidden CSS regex pseudo-selectors"
+                }
+                if (spec.url.isNotBlank() && !isAllowedUntrustedEndpointUrl(spec.url, declaredUntrustedOrigins)) {
+                    errors += "$tag endpoint '$verb' url must stay within {baseUrl}/{itemUrl}/{chapterUrl} or declared HTTPS origins"
+                }
+            }
             // The raw {query} var is the UNENCODED search term — legitimate only in formBody
             // values (the executor form-encodes those). In a URL it must be {queryEncoded} and in
             // a JSON body {queryJson}; the raw form would break (or corrupt the body) on the first
@@ -251,7 +336,9 @@ public class DefaultSourceConfigValidator(
             if (spec.format.isNotEmpty() && spec.format !in SUPPORTED_FORMATS) {
                 errors += "$tag endpoint '$verb' has unknown format '${spec.format}'"
             }
-            if (spec.format == "dilar-ecies-v16" && (
+            if (isUntrusted && spec.format == "dilar-ecies-v16") {
+                errors += "$tag encrypted reader format 'dilar-ecies-v16' is forbidden for untrusted external sources"
+            } else if (spec.format == "dilar-ecies-v16" && (
                     verb != "pages" || spec.method.lowercase() !in setOf("", "get") ||
                         spec.url != "{baseUrl}/api/chapters/{chapterId}" ||
                         !HttpDestination.isValidSignedHttpsOrigin(source.baseUrl) ||
@@ -263,8 +350,8 @@ public class DefaultSourceConfigValidator(
             ) {
                 errors += "$tag encrypted reader requires its compiled HTTPS endpoint and private header-free transport"
             }
-            if (spec.pageStart < 0) {
-                errors += "$tag endpoint '$verb' pageStart must be non-negative"
+            if (spec.pageStart !in 0..maxPageStart) {
+                errors += "$tag endpoint '$verb' pageStart must be in 0..$maxPageStart"
             }
             validateHeaderMap(tag, "endpoint '$verb' headers", spec.headers, errors)
             for (marker in spec.challengeMarkers) {
@@ -291,18 +378,53 @@ public class DefaultSourceConfigValidator(
         errors: MutableList<String>,
     ) {
         for ((key, spec) in source.fields) {
+            if (isUntrusted) {
+                if (spec.selector.length > UNTRUSTED_MAX_CSS_SELECTOR_LENGTH ||
+                    spec.listSelector.length > UNTRUSTED_MAX_CSS_SELECTOR_LENGTH ||
+                    spec.fallbackSelectors.any { it.length > UNTRUSTED_MAX_CSS_SELECTOR_LENGTH }
+                ) {
+                    errors += "$tag field '$key' CSS selector exceeds maximum length of $UNTRUSTED_MAX_CSS_SELECTOR_LENGTH"
+                }
+                if (Extractor.containsCssRegexPseudoSelector(spec.selector) ||
+                    Extractor.containsCssRegexPseudoSelector(spec.listSelector) ||
+                    spec.fallbackSelectors.any(Extractor::containsCssRegexPseudoSelector)
+                ) {
+                    errors += "$tag field '$key' uses forbidden CSS regex pseudo-selectors"
+                }
+                if (spec.path.length > UNTRUSTED_MAX_LOCATOR_LENGTH ||
+                    spec.fallbackPath.length > UNTRUSTED_MAX_LOCATOR_LENGTH ||
+                    spec.listPath.length > UNTRUSTED_MAX_LOCATOR_LENGTH
+                ) {
+                    errors += "$tag field '$key' JSON locator exceeds maximum length of $UNTRUSTED_MAX_LOCATOR_LENGTH"
+                }
+                if (spec.template.length > UNTRUSTED_MAX_TEMPLATE_LENGTH) {
+                    errors += "$tag field '$key' template exceeds maximum length of $UNTRUSTED_MAX_TEMPLATE_LENGTH"
+                }
+            }
             for (transform in spec.transform) {
+                if (isUntrusted) {
+                    if (transform.args.any { (k, v) -> k.length > UNTRUSTED_MAX_TRANSFORM_ARG_LENGTH || v.length > UNTRUSTED_MAX_TRANSFORM_ARG_LENGTH } ||
+                        transform.list.any { it.length > UNTRUSTED_MAX_TRANSFORM_ARG_LENGTH }
+                    ) {
+                        errors += "$tag field '$key' transform '${transform.fn}' argument exceeds maximum length of $UNTRUSTED_MAX_TRANSFORM_ARG_LENGTH"
+                    }
+                }
                 if (!strategies.hasTransform(transform.fn)) {
                     errors += "$tag field '$key' references unknown transform '${transform.fn}'"
                 } else if (transform.fn == "regex-replace" || transform.fn == "regex-extract") {
                     val pattern = transform.args["pattern"].orEmpty()
-                    if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
-                        errors += "$tag field '$key' transform '${transform.fn}' regex pattern exceeds maximum length of $MAX_REGEX_PATTERN_LENGTH"
+                    if (pattern.length > maxRegexPatternLength) {
+                        errors += "$tag field '$key' transform '${transform.fn}' regex pattern exceeds maximum length of $maxRegexPatternLength"
                     } else if (pattern.isNotEmpty()) {
-                        try {
-                            Regex(pattern)
-                        } catch (_: Exception) {
-                            errors += "$tag field '$key' transform '${transform.fn}' has an invalid regex pattern"
+                        val safetyReason = RegexSafety.checkPortableRegex(pattern)
+                        if (safetyReason != null) {
+                            errors += "$tag field '$key' transform '${transform.fn}' has an unsafe or non-portable regex pattern ($safetyReason)"
+                        } else {
+                            try {
+                                Regex(pattern)
+                            } catch (_: Exception) {
+                                errors += "$tag field '$key' transform '${transform.fn}' has an invalid regex pattern"
+                            }
                         }
                     }
                     if (transform.fn == "regex-extract") {
@@ -707,6 +829,8 @@ public class DefaultSourceConfigValidator(
         for (host in hosts) {
             if (!isBareHost(host, requireTrustedOrigin = requireTrustedOrigin)) {
                 errors += "$tag $field entry '$host' must be a bare host (no scheme, path, or spaces)"
+            } else if (isUntrusted && HttpDestination.isDisallowedUntrustedHost(host)) {
+                errors += "$tag $field entry '$host' is not permitted for untrusted external sources"
             }
         }
     }
@@ -715,22 +839,86 @@ public class DefaultSourceConfigValidator(
         tag: String,
         field: String,
         suffixes: List<String>,
+        source: SourceConfig,
         errors: MutableList<String>,
     ) {
+        val allowedRegistrableDomains = if (isUntrusted) {
+            buildSet {
+                HttpDestination.parse(source.baseUrl)?.host?.let { HttpDestination.registrableDomain(it) }?.let(::add)
+                if (source.imageBase.isNotEmpty()) {
+                    HttpDestination.parse(source.imageBase)?.host?.let { HttpDestination.registrableDomain(it) }?.let(::add)
+                }
+            }
+        } else {
+            emptySet()
+        }
         for (suffix in suffixes) {
             if (!HttpDestination.isValidDomainSuffix(suffix)) {
                 errors += "$tag $field entry '$suffix' must be a bare ASCII DNS domain suffix with at least 2 labels"
+            } else if (isUntrusted) {
+                val lower = suffix.asciiLowercase()
+                if (HttpDestination.isDisallowedUntrustedHost(lower) ||
+                    allowedRegistrableDomains.none { reg -> lower == reg || lower.endsWith(".$reg") }
+                ) {
+                    errors += "$tag $field entry '$suffix' must match the registrable domain of baseUrl or imageBase"
+                }
             }
         }
+    }
+
+    private fun isValidBaseOrImageUrl(
+        url: String,
+        requireHttps: Boolean = false,
+    ): Boolean {
+        if ('?' in url || '#' in url) return false
+        val destination = HttpDestination.parse(url) ?: return false
+        if (destination.credentialOrigin == null) return false
+        if (requireHttps && destination.scheme != "https") return false
+        if (isUntrusted && HttpDestination.isDisallowedUntrustedHost(destination.host)) return false
+        return true
     }
 
     private fun isValidAbsoluteHttpUrl(
         url: String,
         requireHttps: Boolean = false,
+        rejectUntrustedHost: Boolean = false,
     ): Boolean {
         if ('#' in url) return false
         val destination = HttpDestination.parse(url) ?: return false
-        return !requireHttps || destination.scheme == "https"
+        if (requireHttps && destination.scheme != "https") return false
+        if (rejectUntrustedHost && (destination.credentialOrigin == null || HttpDestination.isDisallowedUntrustedHost(destination.host))) {
+            return false
+        }
+        return true
+    }
+
+    private fun isAllowedUntrustedEndpointUrl(
+        url: String,
+        declaredOrigins: Set<me.manga.kira.source.engine.internal.CredentialOrigin>,
+    ): Boolean {
+        if (url.startsWith("{baseUrl}")) {
+            val rest = url.removePrefix("{baseUrl}")
+            return rest.isEmpty() || rest.first() == '/' || rest.first() == '?'
+        }
+        if (url.startsWith("{itemUrl}")) {
+            val rest = url.removePrefix("{itemUrl}")
+            return rest.isEmpty() || rest.first() !in ".@:"
+        }
+        if (url.startsWith("{chapterUrl}")) {
+            val rest = url.removePrefix("{chapterUrl}")
+            return rest.isEmpty() || rest.first() !in ".@:"
+        }
+        if (!url.startsWith("https://", ignoreCase = true)) return false
+        val authorityStart = "https://".length
+        val authorityEnd = url.indexOfAny(charArrayOf('/', '?', '#'), startIndex = authorityStart)
+            .let { if (it < 0) url.length else it }
+        val authority = url.substring(authorityStart, authorityEnd)
+        if ('{' in authority || '}' in authority) return false
+        val substituted = TEMPLATE_PLACEHOLDER_TOKEN.replace(url, "placeholder")
+        val destination = HttpDestination.parse(substituted) ?: return false
+        val origin = destination.credentialOrigin ?: return false
+        if (origin.scheme != "https" || HttpDestination.isDisallowedUntrustedHost(destination.host)) return false
+        return origin in declaredOrigins
     }
 
     private fun validateHeaderMap(
@@ -747,6 +935,9 @@ public class DefaultSourceConfigValidator(
             }
             if (!HeaderNamePolicy.isValidHeaderValue(value)) {
                 errors += "$tag $fieldLabel: header value contains invalid control or non-ASCII characters"
+            }
+            if (isUntrusted && (name.length > UNTRUSTED_MAX_TRANSFORM_ARG_LENGTH || value.length > UNTRUSTED_MAX_TRANSFORM_ARG_LENGTH)) {
+                errors += "$tag $fieldLabel: header name or value exceeds maximum length of $UNTRUSTED_MAX_TRANSFORM_ARG_LENGTH"
             }
         }
     }
@@ -778,6 +969,25 @@ public class DefaultSourceConfigValidator(
         internal const val MAX_CHALLENGE_MARKER_LENGTH = 256
         internal const val MAX_SOURCE_COMPLEXITY = 20_000L
         internal const val MAX_REGEX_PATTERN_LENGTH = 256
+        internal const val MAX_PAGE_START = 1000
+
+        internal const val UNTRUSTED_MAX_SOURCES = 64
+        internal const val UNTRUSTED_MAX_SOURCE_COMPLEXITY = 5_000L
+        internal const val UNTRUSTED_MAX_TRUSTED_HOSTS = 4
+        internal const val UNTRUSTED_MAX_TRUSTED_DOMAIN_SUFFIXES = 2
+        internal const val UNTRUSTED_MAX_TRANSFORM_STEPS = 16
+        internal const val UNTRUSTED_MAX_TRANSFORM_ARG_LENGTH = 512
+        internal const val UNTRUSTED_MAX_REGEX_PATTERN_LENGTH = 128
+        internal const val UNTRUSTED_MAX_CSS_SELECTOR_LENGTH = 256
+        internal const val UNTRUSTED_MAX_LOCATOR_LENGTH = 256
+        internal const val UNTRUSTED_MAX_TEMPLATE_LENGTH = 1024
+        internal const val UNTRUSTED_MAX_URL_LENGTH = 2048
+        internal const val UNTRUSTED_MAX_JSON_BODY_LENGTH = 8192
+        internal const val UNTRUSTED_MAX_PAGE_START = 100
+
+        private val KNOWN_ENDPOINT_VERBS = setOf("home", "featured", "search", "details", "chapters", "pages")
+        private val LIST_VERBS = setOf("home", "featured", "search")
+        private val TEMPLATE_PLACEHOLDER_TOKEN = Regex("""\{[A-Za-z0-9_]+\}""")
 
         // Lifecycle metadata whitelists (SourceRegistry retirement §2). SUPPORTED_SITE_STATES
         // mirrors the persisted SourceState enum (:data:local) — the catalog sync maps the string

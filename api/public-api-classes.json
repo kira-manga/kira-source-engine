@@ -1,5 +1,7 @@
 {
   "source-contract": [
+    "me.manga.kira.source.contracts.OpenSourceNamespace",
+    "me.manga.kira.source.contracts.OpenSourceParser",
     "me.manga.kira.source.contracts.SourceBaseUrlKt",
     "me.manga.kira.source.contracts.SourceBaseUrlProvider",
     "me.manga.kira.source.contracts.SourceChallengeListener",
@@ -44,7 +46,17 @@
     "me.manga.kira.source.contracts.model.FilterRequestSpec",
     "me.manga.kira.source.contracts.model.FilterSpec",
     "me.manga.kira.source.contracts.model.IconSpec",
+    "me.manga.kira.source.contracts.model.OpenRepositoryMeta",
+    "me.manga.kira.source.contracts.model.OpenSourceArtifact",
+    "me.manga.kira.source.contracts.model.OpenSourceArtifact$BareConfig",
+    "me.manga.kira.source.contracts.model.OpenSourceArtifact$Document",
+    "me.manga.kira.source.contracts.model.OpenSourceArtifact$Repository",
+    "me.manga.kira.source.contracts.model.OpenSourceArtifact$SingleSource",
+    "me.manga.kira.source.contracts.model.OpenSourceEntry",
+    "me.manga.kira.source.contracts.model.OpenSourcePackage",
+    "me.manga.kira.source.contracts.model.OpenSourceRepositoryManifest",
     "me.manga.kira.source.contracts.model.PaginationSpec",
+    "me.manga.kira.source.contracts.model.SourceAuthorMeta",
     "me.manga.kira.source.contracts.model.SourceConfig",
     "me.manga.kira.source.contracts.model.SourceConfigDocument",
     "me.manga.kira.source.contracts.model.TransformSpec"
@@ -56,7 +68,8 @@
     "me.manga.kira.source.engine.HeaderTrustTier",
     "me.manga.kira.source.engine.HostTrustPolicy",
     "me.manga.kira.source.engine.SourceDeclarationCapabilities",
-    "me.manga.kira.source.engine.SourceDeclarationFinding"
+    "me.manga.kira.source.engine.SourceDeclarationFinding",
+    "me.manga.kira.source.engine.SourceTrustProfile"
   ],
   "source-testkit": [
     "me.manga.kira.sources.testkit.ApprovedSourceDeclarationsKt",

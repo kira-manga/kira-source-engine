@@ -71,7 +71,7 @@ public data class SourceConfig(
     val fields: Map<String, FieldSpec> = emptyMap(),
     /**
      * Genres to suppress, for parity with legacy sources that drop blacklisted items. Applied by the
-     * engine on every list verb (`GenericSourceClient.isBlacklistedByGenre`, covered by a golden
+     * engine on every list verb (`GenericSourceEngine` genre blacklist filtering, covered by a golden
      * test); bundled pilots such as Zazamanga and Tapas rely on it.
      */
     val blacklistGenres: List<String> = emptyList(),
@@ -203,10 +203,11 @@ public data class EndpointSpec(
     /**
      * JSONPath to the result array. May be COMMA-separated candidates (`"webp_pages,pages"`) — the engine
      * picks the first whose array is non-empty (coalesce). [rootDirs], if set, pairs a token with each
-     * candidate, surfaced to field templates as the `{root:__dir}` var (e.g. `hq_webp` vs `hq`).
+     * candidate, surfaced to field templates via a [FieldSpec.vars] entry bound to `root:__dir`
+     * (e.g. `hq_webp` vs `hq`).
      */
     val root: String = "",
-    /** Per-candidate tokens paired positionally with the comma-split [root]; exposed as `{root:__dir}`. */
+    /** Per-candidate tokens paired positionally with the comma-split [root]; bound via `root:__dir` in [FieldSpec.vars]. */
     val rootDirs: List<String> = emptyList(),
     val listSelector: String = "",
     val formBody: Map<String, String> = emptyMap(),

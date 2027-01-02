@@ -191,8 +191,8 @@ class GenericSourceEngineRedirectTest {
             GenericSourceEngine(source, http, FakeHeaderStore(captured)).home(1).valueOrFail()
             assertEquals(listOf("http://api.test/start", "https://api.test/done"), http.requests.map { it.url })
             val expectedSecondHop = if (imageBase.isEmpty()) {
-                // Tier A (cOoKiE) stripped and synthetic non-URL Referer dropped; Tier B headers preserved.
-                mapOf("X-Precedence" to "captured", "X-Arbitrary" to "fixture-value")
+                // Tier B strict allowlist strips Tier A credentials, custom headers, and non-URL Referer.
+                emptyMap()
             } else {
                 merged
             }

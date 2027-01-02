@@ -98,11 +98,21 @@ public object DeclarationCapabilityFixtures {
 
         val pathFilter = FilterDefinition("category", "Category", "text", default = "all", request = FilterRequestSpec("path", "category"))
         val bodyFilter = FilterDefinition("term", "Term", "text", request = FilterRequestSpec("body-json", "term"))
-        accept("placeholder_filters_share_active_request_namespace", source(
+        accept("placeholder_filters_bind_to_matching_request_surfaces", source(
             endpoints = mapOf("search" to EndpointSpec(
-                "{baseUrl}/{category}?term={term}", method = "post-json", jsonBody = """{"category":"{category}","term":"{term}"}""",
+                "{baseUrl}/{category}", method = "post-json", jsonBody = """{"term":"{term}"}""",
             )), filters = listOf(pathFilter, bodyFilter),
         ))
+        reject("body_json_filter_not_available_in_url", source(
+            endpoints = mapOf("search" to EndpointSpec(
+                "{baseUrl}/search?term={term}", method = "post-json", jsonBody = """{"term":"{term}"}""",
+            )), filters = listOf(bodyFilter),
+        ), "template.variable.unsupported", "endpoints[search].url")
+        reject("path_filter_not_available_in_json_body", source(
+            endpoints = mapOf("search" to EndpointSpec(
+                "{baseUrl}/{category}", method = "post-json", jsonBody = """{"category":"{category}"}""",
+            )), filters = listOf(pathFilter),
+        ), "template.variable.unsupported", "endpoints[search].jsonBody")
         accept("path_filter_also_available_in_form_values", source(
             endpoints = mapOf("search" to EndpointSpec("{baseUrl}/{category}", method = "post-form", formBody = mapOf("category" to "{category}"))),
             filters = listOf(pathFilter),

@@ -97,7 +97,7 @@ internal class HtmlItemScope(
         // Template-only HTML fields omit selector (defaults: selector="", attr="text") — skip reading
         // the whole card's concatenated text so the template runs without requiring ":not(*)" hacks.
         val skipSelfPrimary = spec.selector.isEmpty() && spec.attr == "text" && spec.template.isNotEmpty()
-        val filterPlaceholders = spec.lazyAttrChain.isNotEmpty()
+        val filterPlaceholders = spec.lazyAttrChain.isNotEmpty() || isImageAttribute(spec.attr)
 
         val primary = if (skipSelfPrimary) {
             null
@@ -161,6 +161,23 @@ internal class HtmlItemScope(
     }
 
     companion object {
+        private val IMAGE_ATTRIBUTES = setOf(
+            "src",
+            "data-src",
+            "data-lazy-src",
+            "data-original",
+            "data-lazy",
+            "data-url",
+            "data-srcset",
+            "srcset",
+            "data-backup",
+        )
+
+        internal fun isImageAttribute(attr: String): Boolean {
+            val normalized = attr.asciiLowercase().removePrefix("abs:")
+            return normalized in IMAGE_ATTRIBUTES
+        }
+
         internal fun isPlaceholderImageValue(value: String): Boolean {
             val trimmed = value.trim()
             return trimmed.startsWith("data:", ignoreCase = true) ||
@@ -196,6 +213,81 @@ internal object Extractor {
 
     /** Parse with the executor's actual CSS implementation; never evaluate against provider content. */
     fun isSupportedSelector(selector: String): Boolean = compileCssSelector(selector) != null
+
+    /**
+     * Detects Ksoup CSS regex pseudo-selectors (`:matches`, `:matchesOwn`, `:matchesWholeText`,
+     * `:matchesWholeOwnText`) and regex attribute operators (`[attr~=...]`) outside quoted strings.
+     */
+    fun containsCssRegexPseudoSelector(selector: String): Boolean {
+        val len = selector.length
+        var i = 0
+        var quote: Char? = null
+        var bracketDepth = 0
+        while (i < len) {
+            val c = selector[i]
+            if (quote != null) {
+                if (c == '\\' && i + 1 < len) {
+                    i += 2
+                    continue
+                }
+                if (c == quote) quote = null
+                i++
+                continue
+            }
+            when (c) {
+                '\'', '"' -> {
+                    quote = c
+                    i++
+                }
+                '[' -> {
+                    bracketDepth++
+                    i++
+                }
+                ']' -> {
+                    if (bracketDepth > 0) bracketDepth--
+                    i++
+                }
+                '~' -> {
+                    if (bracketDepth > 0 && i + 1 < len && selector[i + 1] == '=') {
+                        return true
+                    }
+                    i++
+                }
+                ':' -> {
+                    val start = i + 1
+                    var end = start
+                    while (end < len && selector[end].isAsciiLetter()) end++
+                    val pseudo = selector.substring(start, end).asciiLowercase()
+                    if (pseudo in KSOUP_REGEX_PSEUDO_SELECTORS) {
+                        var look = end
+                        while (look < len && selector[look].isWhitespace()) look++
+                        if (look < len && selector[look] == '(') return true
+                    }
+                    i = maxOf(end, i + 1)
+                }
+                else -> i++
+            }
+        }
+        return false
+    }
+
+    private val KSOUP_REGEX_PSEUDO_SELECTORS = setOf(
+        "matches",
+        "matchesown",
+        "matcheswholetext",
+        "matcheswholeowntext",
+    )
+
+    internal val VALID_SCRIPT_ID = Regex("[A-Za-z0-9_-]{1,64}")
+
+    private val RAWTEXT_SKIP_TAGS = setOf(
+        "textarea",
+        "style",
+        "noscript",
+        "title",
+        "xmp",
+        "iframe",
+    )
 
     /** Item scopes for a list endpoint (home/popular/search) or a page-image list. */
     fun listScopes(
@@ -242,35 +334,70 @@ internal object Extractor {
     }
 
     /**
-     * Single-pass linear scan for `<script ... id="<id>" ...>{...}</script>` outside HTML comments.
-     * Returns null on any ambiguity or non-JSON content so the caller safely falls back to Ksoup.
+     * Single-pass HTML tag-aware linear scan for `<script ... id="<id>" ...>{...}</script>` outside
+     * HTML comments, element attributes, rawtext elements (`<textarea>`, `<style>`, `<noscript>`,
+     * `<title>`, `<xmp>`, `<iframe>`), and `<template>` blocks. Follows HTML5 rules (no self-closing
+     * `<script />` shortcut). Returns null on any ambiguity or non-JSON content so the caller safely
+     * falls back to Ksoup.
      */
     internal fun fastScanScriptJson(body: String, id: String): String? {
-        if (id.isEmpty()) return null
+        if (id.isEmpty() || !VALID_SCRIPT_ID.matches(id)) return null
         val len = body.length
         var pos = 0
+        var templateDepth = 0
         while (pos < len) {
-            val scriptIdx = body.indexOf("<script", startIndex = pos, ignoreCase = true)
-            if (scriptIdx < 0) return null
-            // Skip any HTML comments that start before this <script tag.
-            val commentIdx = body.indexOf("<!--", startIndex = pos)
-            if (commentIdx >= 0 && commentIdx < scriptIdx) {
-                val commentEnd = body.indexOf("-->", startIndex = commentIdx + 4)
+            val lt = body.indexOf('<', startIndex = pos)
+            if (lt < 0 || lt + 1 >= len) return null
+
+            val next = body[lt + 1]
+            // HTML comment: <!-- ... -->
+            if (next == '!' && lt + 3 < len && body[lt + 2] == '-' && body[lt + 3] == '-') {
+                val commentEnd = body.indexOf("-->", startIndex = lt + 4)
                 if (commentEnd < 0) return null
                 pos = commentEnd + 3
                 continue
             }
-            val afterTagName = scriptIdx + 7
-            if (afterTagName >= len) return null
-            val boundary = body[afterTagName]
-            if (boundary != ' ' && boundary != '\t' && boundary != '\r' && boundary != '\n' && boundary != '/' && boundary != '>') {
-                pos = afterTagName
+            // Doctype / declaration / processing instruction: <! ... > or <? ... >
+            if (next == '!' || next == '?') {
+                val declEnd = body.indexOf('>', startIndex = lt + 2)
+                if (declEnd < 0) return null
+                pos = declEnd + 1
                 continue
             }
-            // Parse opening tag attributes up to unquoted '>'.
-            var cursor = afterTagName
+            // Closing tag: </tagName ... >
+            if (next == '/') {
+                var nameEnd = lt + 2
+                while (nameEnd < len && isHtmlTagNameChar(body[nameEnd])) nameEnd++
+                val closeTagName = body.substring(lt + 2, nameEnd).asciiLowercase()
+                if (closeTagName == "template" && templateDepth > 0) {
+                    templateDepth--
+                }
+                val gt = body.indexOf('>', startIndex = nameEnd)
+                if (gt < 0) return null
+                pos = gt + 1
+                continue
+            }
+            // Opening tag: <tagName ... >
+            if (!next.isAsciiLetter()) {
+                pos = lt + 1
+                continue
+            }
+            var nameEnd = lt + 1
+            while (nameEnd < len && isHtmlTagNameChar(body[nameEnd])) nameEnd++
+            val tagLower = body.substring(lt + 1, nameEnd).asciiLowercase()
+            if (nameEnd < len) {
+                val boundary = body[nameEnd]
+                if (!boundary.isWhitespace() && boundary != '/' && boundary != '>') {
+                    pos = nameEnd
+                    continue
+                }
+            }
+
+            // Parse opening tag attributes up to unquoted '>' so <script ...> inside attribute
+            // values (e.g. <div data-x='<script id="...">'>) is skipped cleanly.
+            val checkScriptId = tagLower == "script" && templateDepth == 0
+            var cursor = nameEnd
             var matchedId = false
-            var selfClosing = false
             var tagEnd = -1
             while (cursor < len) {
                 val iterStart = cursor
@@ -282,7 +409,6 @@ internal object Extractor {
                 }
                 if (body[cursor] == '/') {
                     if (cursor + 1 < len && body[cursor + 1] == '>') {
-                        selfClosing = true
                         tagEnd = cursor + 1
                         break
                     }
@@ -291,11 +417,11 @@ internal object Extractor {
                     cursor++
                     continue
                 }
-                val nameStart = cursor
+                val attrNameStart = cursor
                 while (cursor < len && !body[cursor].isWhitespace() && body[cursor] != '=' && body[cursor] != '>' && body[cursor] != '/') {
                     cursor++
                 }
-                val attrName = body.substring(nameStart, cursor)
+                val attrName = body.substring(attrNameStart, cursor)
                 while (cursor < len && body[cursor].isWhitespace()) cursor++
                 var attrValue: String? = null
                 if (cursor < len && body[cursor] == '=') {
@@ -307,47 +433,72 @@ internal object Extractor {
                         val valStart = cursor + 1
                         val valEnd = body.indexOf(quote, startIndex = valStart)
                         if (valEnd < 0) return null
-                        attrValue = body.substring(valStart, valEnd)
+                        if (checkScriptId && attrName.equals("id", ignoreCase = true)) {
+                            attrValue = body.substring(valStart, valEnd)
+                        }
                         cursor = valEnd + 1
                     } else {
                         val valStart = cursor
                         while (cursor < len && !body[cursor].isWhitespace() && body[cursor] != '>') cursor++
-                        attrValue = body.substring(valStart, cursor)
+                        if (checkScriptId && attrName.equals("id", ignoreCase = true)) {
+                            attrValue = body.substring(valStart, cursor)
+                        }
                     }
                 }
-                if (attrName.equals("id", ignoreCase = true) && attrValue == id) {
+                if (checkScriptId && attrName.equals("id", ignoreCase = true) && attrValue == id) {
                     matchedId = true
                 }
                 if (cursor <= iterStart) return null
             }
             if (tagEnd < 0) return null
-            if (selfClosing) {
-                pos = tagEnd + 1
-                continue
-            }
-            val closeStart = findClosingScriptTag(body, tagEnd + 1) ?: return null
-            if (matchedId) {
-                val content = body.substring(tagEnd + 1, closeStart)
-                val trimmed = content.trim()
-                if (trimmed.isNotEmpty() && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
-                    return content
+
+            when {
+                tagLower == "script" -> {
+                    // HTML5 never treats <script ... /> as self-closing; always scan to </script>.
+                    val closeStart = findClosingTag(body, "script", tagEnd + 1) ?: return null
+                    if (matchedId) {
+                        val content = body.substring(tagEnd + 1, closeStart)
+                        val trimmed = content.trim()
+                        if (trimmed.isNotEmpty() && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+                            return content
+                        }
+                        return null
+                    }
+                    val closeGt = body.indexOf('>', startIndex = closeStart + 8)
+                    if (closeGt < 0) return null
+                    pos = closeGt + 1
                 }
-                return null
+                tagLower in RAWTEXT_SKIP_TAGS -> {
+                    val closeStart = findClosingTag(body, tagLower, tagEnd + 1) ?: return null
+                    val closeGt = body.indexOf('>', startIndex = closeStart + 2 + tagLower.length)
+                    if (closeGt < 0) return null
+                    pos = closeGt + 1
+                }
+                tagLower == "template" -> {
+                    templateDepth++
+                    pos = tagEnd + 1
+                }
+                else -> {
+                    pos = tagEnd + 1
+                }
             }
-            pos = closeStart + 8
         }
         return null
     }
 
-    private fun findClosingScriptTag(body: String, fromIndex: Int): Int? {
+    private fun isHtmlTagNameChar(c: Char): Boolean =
+        c.isAsciiLetter() || c in '0'..'9' || c == '-' || c == ':'
+
+    private fun findClosingTag(body: String, tagLower: String, fromIndex: Int): Int? {
+        val needle = "</$tagLower"
         var search = fromIndex
         while (search < body.length) {
-            val idx = body.indexOf("</script", startIndex = search, ignoreCase = true)
+            val idx = body.indexOf(needle, startIndex = search, ignoreCase = true)
             if (idx < 0) return null
-            val after = idx + 8
+            val after = idx + needle.length
             if (after < body.length) {
                 val c = body[after]
-                if (c == '>' || c.isWhitespace()) return idx
+                if (c == '>' || c == '/' || c.isWhitespace()) return idx
             }
             search = after
         }
